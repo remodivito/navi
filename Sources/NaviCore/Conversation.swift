@@ -74,6 +74,10 @@ public final class Conversation {
 
     /// After this long without a question, the next one says what it's carrying on from.
     public static let longBreak: TimeInterval = 4 * 3600
+    /// A kept conversation older than this isn't brought back at launch: by the next day it's
+    /// a different sitting, and its topic over the ask bar read as a lesson still loaded
+    /// (2026-11-03). Its transcript stays in History.
+    public static let staleAfter: TimeInterval = 24 * 3600
     /// Questions within this long also get the previous screenshot.
     public static let quickFollowUp: TimeInterval = 120
     /// The recap's turns in full; older ones get a line each, within `recapBudget` characters.
@@ -284,6 +288,9 @@ public final class Conversation {
     public static func recap(_ exchanges: [Exchange], lesson: Bool, now: Date = Date()) -> String {
         func clip(_ s: String, _ n: Int) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
         func words(_ reply: String) -> String { TagParser.parse(reply).text }
+        // Working written on screen stays in: screenshots leave Navi's marks out, so without it
+        // Claude couldn't see the blank it had asked them to fill (4 Nov take: "I haven't set up a blank").
+        func wordsAndWriting(_ reply: String) -> String { words(written(reply)) }
         if lesson, let last = exchanges.last {
             return "Your last reply, about the previous screenshot (no longer attached):\n" + clip(last.reply, 600)
         }
@@ -299,7 +306,7 @@ public final class Conversation {
         var full: [String] = []
         for e in recent {
             full.append("User: " + clip(e.asked ?? e.said, 300))
-            full.append("You: " + clip(words(e.reply), 600))
+            full.append("You: " + clip(wordsAndWriting(e.reply), 600))
         }
         // Older turns, a line each, newest kept first if the budget runs out.
         var older: [String] = []
@@ -315,6 +322,18 @@ public final class Conversation {
         var lines = [head]
         if !older.isEmpty { lines.append("Earlier, in brief:"); lines += older; lines.append("Most recently:") }
         return (lines + full).joined(separator: "\n")
+    }
+
+    /// A reply with each [WRITE] tag turned into words saying what it wrote: (wrote "100 = ___P").
+    static func written(_ reply: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"\[WRITE:[^:\]\n]*:([^\]\n]*)\]"#, options: [.caseInsensitive]) else { return reply }
+        let s = reply as NSString
+        var out = reply
+        for m in re.matches(in: reply, range: NSRange(location: 0, length: s.length)).reversed() {
+            let plain = Formula.parts(s.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)).text
+            out = (out as NSString).replacingCharacters(in: m.range, with: "(wrote \"\(plain)\")")
+        }
+        return out
     }
 
     // MARK: Kept between launches
@@ -352,6 +371,11 @@ public final class Conversation {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
         guard let s = try? d.decode(Saved.self, from: data) else { return }
+        // Yesterday's conversation starts fresh: nothing of it comes back, and the file goes.
+        if let last = s.turns.last?.at ?? s.started, Date().timeIntervalSince(last) > Self.staleAfter {
+            try? FileManager.default.removeItem(at: store)
+            return
+        }
         loading = true
         defer { loading = false }
         exchanges = s.turns.map { Exchange(said: $0.said, reply: $0.reply, at: $0.at, asked: $0.asked) }

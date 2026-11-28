@@ -6,11 +6,11 @@ import AppKit
 /// Drives the real app with canned replies (no model) through the situations
 /// that break overlays: interruptions, rapid re-asks, long answers, screen
 /// edges and corners, crowded marks, a second display, the mouse moving
-/// away, the companion turned off, a flood of live transcript. After each it
+/// away, the companion turned off. After each it
 /// checks what's on screen: is the caption where it should be, on screen,
 /// near Navi, off the marks, fully lit, gone when it should be gone, and
 /// idle when nothing moves. Screenshots of every display go to the out
-/// directory with a report. It moves the real mouse pointer and speaks.
+/// directory with a report. It moves the real mouse pointer.
 @MainActor
 final class StressTest {
     private let app: AppController
@@ -36,7 +36,6 @@ final class StressTest {
         await wait(1.5)
 
         await scenario("typed one-beat answer") { await self.typedOneBeat() }
-        await scenario("spoken two beats light every word") { await self.spokenTwoBeats() }
         await scenario("Esc mid-sentence clears everything") { await self.escapeMidSentence() }
         await scenario("rapid re-asks keep one caption") { await self.rapidReasks() }
         await scenario("long typed answer stays readable") { await self.longAnswer() }
@@ -44,7 +43,6 @@ final class StressTest {
         await scenario("crowded marks") { await self.crowded() }
         await scenario("moving away dismisses a finished answer") { await self.moveAway() }
         await scenario("companion off: caption at the pointer") { await self.companionOff() }
-        await scenario("flood of live transcript") { await self.transcriptFlood() }
         await scenario("scroll mid-answer") { await self.scrollMidAnswer() }
         await scenario("idle costs nothing") { await self.idle() }
         await scenario("long answer docks into the notch") { await self.docking() }
@@ -73,35 +71,12 @@ final class StressTest {
         capture("typed")
     }
 
-    private func spokenTwoBeats() async {
-        let s = screenUnderMouse()
-        let a = point(s, 0.3, 0.4), b = point(s, 0.6, 0.62)
-        ask("[POINT:\(px(a, s)):Layers] The Layers panel lists everything on the canvas.\n"
-            + "[SHAPE:circle:\(px(b, s));\(px(NSPoint(x: b.x + 40, y: b.y), s)):Export] Export saves a copy when you're done.", voice: true)
-        await wait(1.6)
-        let early = app.testCaption.snapshot
-        check("words light gradually, not all at once", early.lit < early.words.count, "\(early.lit)/\(early.words.count) lit early")
-        capture("spoken-mid")
-        await waitUntil(12) { self.app.testCaption.snapshot.words.first == "Export" }
-        await waitUntil(3) { self.app.testSpeaking }
-        await wait(1)
-        auditCaption(visible: true, tag: "beat 2")
-        capture("spoken-beat2")
-        await waitUntil(8) { !self.app.testSpeaking }
-        await wait(0.6)
-        let done = app.testCaption.snapshot
-        check("all words lit after speaking", done.lit == done.words.count, "\(done.lit)/\(done.words.count)")
-        auditCaption(visible: true)
-        capture("spoken-end")
-    }
-
     private func escapeMidSentence() async {
         let s = screenUnderMouse()
-        ask("[POINT:\(px(point(s, 0.5, 0.5), s)):Inspector] The inspector shows the settings for whatever you select, one section at a time.", voice: true)
+        ask("[POINT:\(px(point(s, 0.5, 0.5), s)):Inspector] The inspector shows the settings for whatever you select, one section at a time.")
         await wait(1.8)
         app.escape()
         await wait(0.6)
-        check("speech stopped", !app.testSpeaking)
         check("no marks left", app.testOverlays.occupied().isEmpty, "\(app.testOverlays.occupied().count) left")
         auditCaption(visible: false)
     }
@@ -195,28 +170,13 @@ final class StressTest {
         app.escape()
     }
 
-    private func transcriptFlood() async {
-        let words = "could you show me where the export settings went after the last update please".split(separator: " ")
-        for i in 1...words.count * 4 {
-            app.testCaption.show(words.prefix(i / 4 + 1).joined(separator: " "), style: .listening, at: NSEvent.mouseLocation)
-            await wait(0.02)
-        }
-        await wait(0.8)
-        let snap = app.testCaption.snapshot
-        check("final transcript shown in full", snap.words.count == words.count && snap.lit == words.count, "\(snap.lit)/\(snap.words.count)")
-        auditCaption(visible: true)
-        capture("transcript")
-        app.testCaption.hide()
-    }
-
     private func scrollMidAnswer() async {
         let s = screenUnderMouse()
-        ask("[POINT:\(px(point(s, 0.5, 0.4), s)):Header] The header stays put while the list scrolls underneath it, which keeps the totals in view.", voice: true)
+        ask("[POINT:\(px(point(s, 0.5, 0.4), s)):Header] The header stays put while the list scrolls underneath it, which keeps the totals in view.")
         await wait(1.5)
         app.demoScroll()
         await wait(1)
         check("marks cleared by the scroll", app.testOverlays.occupied().isEmpty, "\(app.testOverlays.occupied().count) left")
-        check("narration carries on", app.testSpeaking)
         auditCaption(visible: true)
         app.escape()
     }
@@ -294,9 +254,9 @@ final class StressTest {
 
     // MARK: Driving
 
-    private func ask(_ reply: String, voice: Bool = false) {
+    private func ask(_ reply: String) {
         app.fake = FakeBackend(reply: reply)
-        app.ask("stress", byVoice: voice)
+        app.ask("stress")
     }
 
     private func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }

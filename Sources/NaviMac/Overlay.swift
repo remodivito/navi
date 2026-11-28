@@ -34,6 +34,8 @@ final class OverlayManager {
     /// Displays whose overlay went away or moved (a resolution change, a display unplugged or
     /// rearranged); marks on the others are kept as they were (decision 14).
     var onDisplaysChanged: ((Set<CGDirectDisplayID>) -> Void)?
+    /// What mark labels keep clear of (the caption's pane), in global points.
+    var keepClear: (() -> [NSRect])?
 
     /// Displays changed: keep each surviving display's window and what's drawn on it (the Dock
     /// or the menu bar showing and hiding changes nothing); a new display gets a window.
@@ -52,6 +54,10 @@ final class OverlayManager {
             } else {
                 let w = OverlayWindow(screen: screen)
                 w.sharingType = Settings.shared.showInRecordings ? .readOnly : .none
+                w.canvas.keepClear = { [weak self, weak w] in
+                    guard let self, let w else { return [] }
+                    return (self.keepClear?() ?? []).map { $0.offsetBy(dx: -w.frame.minX, dy: -w.frame.minY) }
+                }
                 kept[id] = w
             }
         }
@@ -125,7 +131,9 @@ final class OverlayView: NSView {
     private enum Group { case drawing, step, highlight }
     private var group = Group.drawing
     private var gestureLayer: CAShapeLayer?
-    private var labelRects: [CGRect] = []
+    private(set) var labelRects: [CGRect] = []
+    /// What labels keep clear of besides each other (the caption's pane), view-local.
+    var keepClear: (() -> [CGRect])?
 
     /// What's drawn now, in this view's coordinates, for the caption to keep clear of.
     var occupied: [CGRect] {
@@ -158,7 +166,7 @@ final class OverlayView: NSView {
         clearGesture()
     }
 
-    /// Fades out everything except an armed step, when the narration ends.
+    /// Fades out everything except an armed step, when the answer clears.
     func fadeDrawings() {
         fadeOut(annotationLayers + highlightLayers)
         annotationLayers = []
@@ -291,10 +299,15 @@ final class OverlayView: NSView {
     func drawPoint(_ p: CGPoint, label: String?, snapped: CGRect?, delay: CFTimeInterval) {
         if let snapped { addOutline(snapped, delay: delay) }
         addPulse(at: p, ringRadius: 22, delay: delay)
-        if let label { addLabel(label, at: CGPoint(x: p.x + 18, y: p.y - 18), delay: delay) }
+        if let label {
+            var mark = CGRect(x: p.x - 22, y: p.y - 22, width: 44, height: 44).insetBy(dx: -6, dy: -6)
+            if let snapped { mark = mark.union(snapped.insetBy(dx: -6, dy: -6)) }
+            addLabel(label, beside: mark, prefer: [.right, .below], delay: delay)
+        }
     }
 
-    func drawTarget(_ p: CGPoint, radius: CGFloat, label: String?, snapped: CGRect?, delay: CFTimeInterval, hover: Bool = false) {
+    func drawTarget(_ p: CGPoint, radius: CGFloat, label: String?, snapped: CGRect?, delay: CFTimeInterval, hover: Bool = false,
+                    verb: String? = nil) {
         group = .step
         defer { group = .drawing }
         // The ring hugs the control when there is one, else a circle round the point.
@@ -332,7 +345,42 @@ final class OverlayView: NSView {
             let sy = snapped == nil ? Look.Breath.scale : min(1.6, 1 + 16 / max(1, shape.height))
             breathe(ring, sx: sx, sy: sy, delay: delay + 0.35)
         }
-        addLabel("\(hover ? "Hover" : "Click"): \(label ?? "here")", at: CGPoint(x: shape.maxX + 8, y: p.y - 8), delay: delay)
+        // The ring breathes out 8 points a side; the label stays clear of it at its widest.
+        let text = "\(verb ?? (hover ? "Hover" : "Click")): \(label ?? "here")"
+        let mark = shape.insetBy(dx: -max(8, shape.width * (Look.Breath.scale - 1) / 2), dy: -max(8, shape.height * (Look.Breath.scale - 1) / 2))
+        addLabel(text, beside: mark, prefer: LabelPlace.targetSides(labelSize(text), beside: mark, in: bounds), delay: delay)
+    }
+
+    /// A ring drawn as a circle closes in on the control found under it after all: the
+    /// same shape `drawTarget` gives a snapped ring. Only when the control sits inside the
+    /// circle, so the label already placed beside it stays clear.
+    func tightenTarget(to snapped: CGRect) {
+        let layers = stepLayers.compactMap { $0 as? CAShapeLayer }.filter { $0.name == Self.targetRing || $0.name == Self.targetFill }
+        let shape = snapped.insetBy(dx: -4, dy: -4)
+        guard let ring = layers.first(where: { $0.name == Self.targetRing }), ring.frame.contains(shape) else { return }
+        let corner = min(10, shape.width / 2, shape.height / 2)
+        let path = CGPath(roundedRect: CGRect(origin: .zero, size: shape.size), cornerWidth: corner, cornerHeight: corner, transform: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for l in layers {
+            // The circle, moved into the new frame's coordinates, morphs into the outline.
+            var shift = CGAffineTransform(translationX: l.frame.minX - shape.minX, y: l.frame.minY - shape.minY)
+            let from = l.path.flatMap { $0.copy(using: &shift) }
+            l.frame = shape
+            l.path = path
+            guard !Buddy.reduceMotion, let from else { continue }
+            let morph = CABasicAnimation(keyPath: "path")
+            morph.fromValue = from
+            morph.toValue = path
+            morph.duration = 0.3
+            morph.timingFunction = Look.Motion.settle
+            l.add(morph, forKey: "tighten")
+        }
+        CATransaction.commit()
+        if !Buddy.reduceMotion {
+            ring.removeAnimation(forKey: "breathe")
+            breathe(ring, sx: min(1.6, 1 + 16 / max(1, shape.width)), sy: min(1.6, 1 + 16 / max(1, shape.height)), delay: 0.3)
+        }
     }
 
     private static let targetFill = "targetFill", targetRing = "targetRing"
@@ -472,12 +520,25 @@ final class OverlayView: NSView {
             layer.add(g, forKey: "demo")
         }
         _ = last
-        if let label { addLabel(label, at: CGPoint(x: first.x + 16, y: first.y - 30), delay: delay) }
+        if let label {
+            let xs = pts.map(\.x), ys = pts.map(\.y)
+            let mark = CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!).insetBy(dx: -16, dy: -16)
+            addLabel(label, beside: mark, prefer: [.right, .above], delay: delay)
+        }
+    }
+
+    /// A coloured stretch of a written line (UTF-16 range).
+    struct Span {
+        let range: NSRange
+        let colour: NSColor
+        init(_ s: Shell.InkSpan) { (range, colour) = (NSRange(location: s.location, length: s.length), Look.colour(s.colour)) }
     }
 
     /// A formula with each standalone letter that names a coloured thing in
-    /// that thing's colour (a² + b² = c² with a, b and c in their colours).
-    static func bound(_ text: String, font: NSFont, base: NSColor, letters: [Character: NSColor]) -> NSAttributedString {
+    /// that thing's colour (a² + b² = c² with a, b and c in their colours), and each
+    /// named part in its thing's colour. `at`: where `text` starts in the line the spans count in.
+    static func bound(_ text: String, font: NSFont, base: NSColor, letters: [Character: NSColor],
+                      spans: [Span] = [], at start: Int = 0) -> NSAttributedString {
         let out = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: base])
         let chars = Array(text)
         var offset = 0
@@ -488,6 +549,12 @@ final class OverlayView: NSView {
             let before = i > 0 ? chars[i - 1] : " ", after = i + 1 < chars.count ? chars[i + 1] : " "
             guard !before.isLetter, !after.isLetter else { continue }
             out.addAttribute(.foregroundColor, value: c, range: NSRange(location: offset, length: len))
+        }
+        let whole = NSRange(location: start, length: out.length)
+        for s in spans {
+            let r = NSIntersectionRange(s.range, whole)
+            guard r.length > 0 else { continue }
+            out.addAttribute(.foregroundColor, value: s.colour, range: NSRange(location: r.location - start, length: r.length))
         }
         return out
     }
@@ -508,9 +575,9 @@ final class OverlayView: NSView {
 
     /// Handwritten text with its top-left at `p` (view-local), revealed left to
     /// right as if being written.
-    func drawWrite(_ text: String, at p: CGPoint, anchor: CGPoint? = nil, delay: CFTimeInterval) {
+    func drawWrite(_ text: String, colours: [Span] = [], at p: CGPoint, anchor: CGPoint? = nil, delay: CFTimeInterval) {
         let font = Self.writingFont(size: 28)
-        let attr = Self.bound(text, font: font, base: markInk, letters: letterColours)
+        let attr = Self.bound(text, font: font, base: markInk, letters: letterColours, spans: colours)
         let size = attr.boundingRect(with: CGSize(width: 900, height: 200), options: [.usesLineFragmentOrigin]).size
         var origin = CGPoint(x: p.x, y: p.y - ceil(size.height))
         origin.x = min(max(origin.x, 6), bounds.width - size.width - 6)
@@ -550,14 +617,14 @@ final class OverlayView: NSView {
     /// slide, changed ones crossfade in place, combining ones fold together.
     /// Returns the new line's frame, or nil if nothing is written there.
     @discardableResult
-    func transformWrite(at anchor: CGPoint, to text: String) -> CGRect? {
+    func transformWrite(at anchor: CGPoint, to text: String, colours: [Span] = []) -> CGRect? {
         guard let i = written.firstIndex(where: { hypot($0.anchor.x - anchor.x, $0.anchor.y - anchor.y) < 24 }) else { return nil }
         var w = written[i]
         let font = Self.writingFont(size: 28)
         let oldTokens = Formula.tokens(w.text, font: font), newTokens = Formula.tokens(text, font: font)
         func tokenLayer(_ t: Formula.Token) -> CATextLayer {
             let l = CATextLayer()
-            l.string = Self.bound(t.text, font: font, base: markInk, letters: letterColours)
+            l.string = Self.bound(t.text, font: font, base: markInk, letters: letterColours, spans: colours, at: t.location)
             l.contentsScale = window?.backingScaleFactor ?? 2
             l.bounds = CGRect(x: 0, y: 0, width: ceil(t.width) + 2, height: w.height)
             l.anchorPoint = CGPoint(x: 0, y: 0)
@@ -671,7 +738,8 @@ final class OverlayView: NSView {
         group = .highlight
         defer { group = .drawing }
         if Tutor.highlightIsLine(r) { sweep(r, delay: delay) } else { lift(r, delay: delay) }
-        if let label { addLabel(label, at: CGPoint(x: r.minX - 5, y: r.maxY + 30), delay: delay) }
+        // Above the box, outside its glowing edge, never on it (a thin row's text is right there).
+        if let label { addLabel(label, beside: r.insetBy(dx: -8, dy: -8), prefer: [.above, .below], delay: delay) }
     }
 
     /// The highlighter: a translucent band revealed left to right behind the light.
@@ -736,6 +804,8 @@ final class OverlayView: NSView {
     }
 
     func drawShape(_ kind: ShapeKind, _ pts: [CGPoint], label: String?, sketchy: Bool, delay: CFTimeInterval, width: CGFloat = Look.Line.mark) {
+        // A ring round a thin thing (a row of text) is drawn steady, with no wobble or echo.
+        let sketchy = sketchy && !Sketch.isThinRing(kind, pts)
         let line = Sketch.polyline(kind, pts, sketchy: sketchy)
         let seed = Sketch.seed(pts)
         if sketchy {
@@ -771,6 +841,16 @@ final class OverlayView: NSView {
     }
 
     private func labelAnchor(_ kind: ShapeKind, _ p: [CGPoint]) -> CGPoint? {
+        if kind == .circle, let box = Sketch.ringBox(p) {
+            // A hugging ring: its label hangs just below its right end (these points are bottom-left origin).
+            let shape = Sketch.loopShape(halfWidth: box.width / 2, halfHeight: box.height / 2)
+            // Round a row of text the label goes on the same row, past the ring's end, where it
+            // covers no other line; with no room there, below like any ring's.
+            if Sketch.isThinRing(kind, p), p[0].x + shape.a + 8 + 140 < bounds.width {
+                return CGPoint(x: p[0].x + shape.a + 8, y: p[0].y + 10)
+            }
+            return CGPoint(x: p[0].x + shape.a * 0.6, y: p[0].y - shape.b - 10)
+        }
         if kind == .circle {
             let r = hypot(p[1].x - p[0].x, p[1].y - p[0].y)
             return CGPoint(x: p[0].x + r * 0.75, y: p[0].y - r * 0.75 - 8)
@@ -841,17 +921,31 @@ final class OverlayView: NSView {
         if !Buddy.reduceMotion { breathe(ring, sx: Look.Breath.scale, sy: Look.Breath.scale, delay: delay + 0.35) }
     }
 
-    /// A small capsule in the ink colour, lit from above like the caption's glass.
-    private func addLabel(_ text: String, at p: CGPoint, delay: CFTimeInterval) {
-        let font = Look.ui(12.5, .semibold)
+    private static let labelPad = CGSize(width: 10, height: 5)
+
+    private func labelText(_ text: String) -> NSAttributedString {
         // Quantity colours are light, so their labels take dark ink; ink blue keeps white.
         let c = markInk.usingColorSpace(.sRGB) ?? markInk
         let light = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
         let textColour = light > 0.55 ? Look.Pane.fill.withAlphaComponent(1) : NSColor.white
-        let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: textColour, .kern: 0.15])
-        let size = attr.boundingRect(with: CGSize(width: 240, height: 200), options: [.usesLineFragmentOrigin]).size
-        let pad = CGSize(width: 10, height: 5)
-        let box = CGSize(width: ceil(size.width) + pad.width * 2, height: ceil(size.height) + pad.height * 2)
+        return NSAttributedString(string: text, attributes: [.font: Look.ui(12.5, .semibold), .foregroundColor: textColour, .kern: 0.15])
+    }
+
+    private func labelSize(_ text: String) -> CGSize {
+        let size = labelText(text).boundingRect(with: CGSize(width: 240, height: 200), options: [.usesLineFragmentOrigin]).size
+        return CGSize(width: ceil(size.width) + Self.labelPad.width * 2, height: ceil(size.height) + Self.labelPad.height * 2)
+    }
+
+    /// A label beside its mark, never on it (`LabelPlace`); none when no side has room.
+    private func addLabel(_ text: String, beside mark: CGRect, prefer: [LabelPlace.Side], delay: CFTimeInterval) {
+        let avoid = labelRects + (keepClear?() ?? [])
+        guard let frame = LabelPlace.place(labelSize(text), beside: mark, in: bounds, avoid: avoid, prefer: prefer) else { return }
+        drawLabel(text, in: frame, delay: delay)
+    }
+
+    /// A label with its top-left near `p` (a drawn shape's end), stepped clear of other labels.
+    private func addLabel(_ text: String, at p: CGPoint, delay: CFTimeInterval) {
+        let box = labelSize(text)
         var origin = CGPoint(x: p.x, y: p.y - box.height)
         origin.x = min(max(origin.x, 8), bounds.width - box.width - 8)
         origin.y = min(max(origin.y, 8), bounds.height - box.height - 8)
@@ -861,11 +955,16 @@ final class OverlayView: NSView {
             let dy = (box.height + 6) * CGFloat((i + 1) / 2) * (i % 2 == 1 ? -1 : 1)
             frame.origin.y = min(max(origin.y + dy, 8), bounds.height - box.height - 8)
         }
-        origin = frame.origin
-        labelRects.append(CGRect(origin: origin, size: box))
+        drawLabel(text, in: frame, delay: delay)
+    }
 
+    /// A small capsule in the ink colour, lit from above like the caption's glass.
+    private func drawLabel(_ text: String, in frame: CGRect, delay: CFTimeInterval) {
+        labelRects.append(frame)
+        let attr = labelText(text), pad = Self.labelPad, box = frame.size
+        let size = CGSize(width: box.width - pad.width * 2, height: box.height - pad.height * 2)
         let bg = CAGradientLayer()
-        bg.frame = CGRect(origin: origin, size: box)
+        bg.frame = frame
         bg.colors = [(markInk.blended(withFraction: 0.18, of: .white) ?? markInk).cgColor, markInk.cgColor]
         bg.startPoint = CGPoint(x: 0.5, y: 1)
         bg.endPoint = CGPoint(x: 0.5, y: 0)

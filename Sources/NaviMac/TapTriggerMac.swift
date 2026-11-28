@@ -52,10 +52,16 @@ final class TapTrigger {
     static func conflict(_ mode: Mode) -> String? {
         guard mode == .fn else { return nil }
         var notes: [String] = []
-        if !FnKey.globeIsFree { notes.append("The Globe key also opens emoji or switches input: set Keyboard › Press 🌐 key to › Do Nothing.") }
+        if !Self.globeIsFree { notes.append("The Globe key also opens emoji or switches input: set Keyboard › Press 🌐 key to › Do Nothing.") }
         if NSWorkspace.shared.runningApplications.contains(where: { ($0.localizedName ?? "").localizedCaseInsensitiveContains("wispr") }) {
             notes.append("Wispr Flow also uses Fn.")
         }
         return notes.isEmpty ? nil : notes.joined(separator: " ")
+    }
+
+    /// Whether macOS leaves the Globe key alone ("Press 🌐 key to: Do Nothing").
+    /// Otherwise a tap also opens emoji, switches input source or starts dictation.
+    static var globeIsFree: Bool {
+        UserDefaults(suiteName: "com.apple.HIToolbox")?.object(forKey: "AppleFnUsageType") as? Int == 0
     }
 }

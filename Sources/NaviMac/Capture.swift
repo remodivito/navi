@@ -59,21 +59,106 @@ enum Capture {
     /// when the cursor moves between them.
     static func orderedScreens() -> [NSScreen] { NSScreen.screens }
 
+    /// ScreenCaptureKit can stall for minutes (another recorder wedging the capture service,
+    /// seen 4 Nov with a screen recording running): a lesson waiting on it froze. Every call
+    /// gets a deadline instead, so a stalled look fails like a missing one and the lesson
+    /// carries on. The stalled call is left to finish (or not) on its own.
+    static func bounded<T>(_ seconds: Double, _ what: String, _ work: @escaping () async throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            let once = NSLock()
+            var answered = false
+            @discardableResult func answer(_ r: Result<T, Error>) -> Bool {
+                once.lock(); defer { once.unlock() }
+                guard !answered else { return false }
+                answered = true
+                cont.resume(with: r)
+                return true
+            }
+            Task { do { answer(.success(try await work())) } catch { answer(.failure(error)) } }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if answer(.failure(NSError(domain: "Capture", code: 2, userInfo: [NSLocalizedDescriptionKey: "The screen capture stalled."]))) {
+                    trace("Capture: \(what) took over \(seconds) s, going on without it.")
+                }
+            }
+        }
+    }
+
+    /// What's on screen to capture, with a deadline (`bounded`).
+    static func shareable() async throws -> SCShareableContent {
+        try await bounded(3, "listing the screen") {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+    }
+
     /// Whether `words` can be read on `screen` right now, by on-device text recognition
     /// (Vision; nothing leaves the Mac). nil if the screen couldn't be read.
     static func shows(_ words: String, on screen: NSScreen) async -> Bool? {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+        let wanted = normalised(words)
+        guard !wanted.isEmpty, let lines = await read(screen) else { return nil }
+        return lines.contains { normalised($0.text).contains(wanted) }
+    }
+
+    /// Where `words` are on `screen` right now, as a rect in AppKit global points: the line
+    /// saying them (as whole words) nearest `control` without being on it, so a list's item
+    /// is found and not the drop-down showing its current choice. nil if nothing reads as
+    /// them, or the screen couldn't be read.
+    static func find(_ words: String, on screen: NSScreen, near control: CGRect) async -> CGRect? {
+        let wanted = " " + normalised(words) + " "
+        guard wanted.count > 2, let lines = await read(screen) else { return nil }
+        let f = screen.frame
+        var best: (distance: CGFloat, rect: CGRect)?
+        for line in lines where (" " + normalised(line.text) + " ").contains(wanted) {
+            // Vision's boxes are fractions of the image with the origin at the bottom left, as AppKit's are.
+            let b = line.box
+            let r = CGRect(x: f.minX + b.minX * f.width, y: f.minY + b.minY * f.height, width: b.width * f.width, height: b.height * f.height)
+            if SnapRule.overControl(r, control) { continue }
+            let d = abs(r.midY - control.midY) + abs(r.midX - control.midX) / 4
+            if best.map({ d < $0.distance }) ?? true { best = (d, r) }
+        }
+        return best?.rect
+    }
+
+    /// The line of text saying `words` that sits level with `box` (global points): across
+    /// it, and its middle within a line's height of the box's. The nearest if several.
+    static func line(_ words: String, on screen: NSScreen, level box: CGRect) async -> CGRect? {
+        let wanted = " " + normalised(words) + " "
+        guard wanted.count > 3, let lines = await read(screen) else { return nil }
+        let f = screen.frame
+        var best: (distance: CGFloat, rect: CGRect)?
+        for line in lines where (" " + normalised(line.text) + " ").contains(wanted) {
+            let b = line.box
+            let r = CGRect(x: f.minX + b.minX * f.width, y: f.minY + b.minY * f.height, width: b.width * f.width, height: b.height * f.height)
+            let d = abs(r.midY - box.midY)
+            guard r.maxX > box.minX, r.minX < box.maxX, d <= max(box.height, r.height, 16) else { continue }
+            if best.map({ d < $0.distance }) ?? true { best = (d, r) }
+        }
+        return best?.rect
+    }
+
+    /// Every line of text on `screen` that crosses `box`, in AppKit global points.
+    static func lines(across box: CGRect, on screen: NSScreen) async -> [CGRect] {
+        guard let lines = await read(screen) else { return [] }
+        let f = screen.frame
+        return lines.map { l in
+            CGRect(x: f.minX + l.box.minX * f.width, y: f.minY + l.box.minY * f.height, width: l.box.width * f.width, height: l.box.height * f.height)
+        }.filter { $0.intersects(box) }
+    }
+
+    /// The lines of text on `screen` right now, by on-device text recognition (Vision;
+    /// nothing leaves the Mac), each with its box as fractions of the screen. nil if the
+    /// screen couldn't be read.
+    static func read(_ screen: NSScreen) async -> [(text: String, box: CGRect)]? {
+        guard let content = try? await shareable(),
               let display = content.displays.first(where: { $0.displayID == displayID(screen) }),
               let image = try? await capture(display: display, screen: screen,
                                              ownApps: content.applications.filter { $0.processID == getpid() }, longEdge: 2200)
         else { return nil }
-        let wanted = normalised(words)
-        guard !wanted.isEmpty else { return nil }
         return await withCheckedContinuation { cont in
             // Vision may call back and also throw: answer exactly once.
             let once = NSLock()
             var answered = false
-            func answer(_ v: Bool?) {
+            func answer(_ v: [(text: String, box: CGRect)]?) {
                 once.lock(); defer { once.unlock() }
                 guard !answered else { return }
                 answered = true
@@ -81,8 +166,10 @@ enum Capture {
             }
             let request = VNRecognizeTextRequest { req, error in
                 guard error == nil else { return answer(nil) }
-                let lines = (req.results as? [VNRecognizedTextObservation] ?? []).compactMap { $0.topCandidates(1).first?.string }
-                answer(lines.contains { normalised($0).contains(wanted) })
+                let lines = (req.results as? [VNRecognizedTextObservation] ?? []).compactMap { o in
+                    o.topCandidates(1).first.map { (text: $0.string, box: o.boundingBox) }
+                }
+                answer(lines)
             }
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = false
@@ -98,7 +185,7 @@ enum Capture {
     static func takeAll() async throws -> [ScreenShot] {
         let screens = orderedScreens()
         let cursor = screenUnderMouse()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await shareable()
         let ownApps = content.applications.filter { $0.processID == getpid() }
 
         let results = await withTaskGroup(of: Result<ScreenShot, Error>.self) { group -> [Result<ScreenShot, Error>] in
@@ -131,6 +218,7 @@ enum Capture {
             // Every display failed: the reason (a missing permission, say) is the first one's.
             throw firstError ?? NSError(domain: "Capture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn't capture any screen."])
         }
+        InkMap.remember(shots)   // where there's something on screen, for the words to keep off
         return shots.sorted { $0.index < $1.index }
     }
 
@@ -144,7 +232,22 @@ enum Capture {
         config.width = Int((points.width * scale).rounded())
         config.height = Int((points.height * scale).rounded())
         config.showsCursor = true
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return try await bounded(4, "a screenshot") { try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) }
+    }
+
+    /// A part of `screen` as it is now (`rect` in points from its top left), Navi's own windows
+    /// left out, at two pixels a point: a sketch's `before_after`. Nil if it can't look.
+    static func crop(_ screen: NSScreen, _ rect: CGRect) async -> CGImage? {
+        guard let content = try? await shareable(),
+              let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else { return nil }
+        let ownApps = content.applications.filter { $0.processID == getpid() }
+        let points = screen.frame.size
+        guard let full = try? await capture(display: display, screen: screen, ownApps: ownApps, longEdge: max(points.width, points.height) * 2)
+        else { return nil }
+        let k = CGFloat(full.width) / points.width
+        let r = CGRect(x: rect.minX * k, y: rect.minY * k, width: rect.width * k, height: rect.height * k).integral
+            .intersection(CGRect(x: 0, y: 0, width: full.width, height: full.height))
+        return r.isEmpty ? nil : full.cropping(to: r)
     }
 
     static func jpeg(_ image: CGImage) -> Data? {
@@ -183,7 +286,7 @@ enum Capture {
     /// soon (a blank pane mid-load). Returns false if it was still changing when time ran out.
     @discardableResult
     static func waitForSettle(screen: NSScreen, timeout: TimeInterval = 3) async -> Bool {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+        guard let content = try? await shareable(),
               let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else { return true }
         let ownApps = content.applications.filter { $0.processID == getpid() }
         let deadline = Date().addingTimeInterval(timeout)
@@ -204,13 +307,35 @@ enum Capture {
         return Task.isCancelled
     }
 
-    private static func grey(_ image: CGImage) -> [UInt8]? {
-        let w = image.width, h = image.height
+    /// A small grey look at `screen` as it is now, Navi's own windows left out, `longEdge`
+    /// pixels along its long side: what `Tutor.Watch` compares with the screenshot a reply
+    /// saw (`look(of:)`). About 50 ms. Nil if it can't look.
+    static func look(at screen: NSScreen, longEdge: Int) async -> Shell.Look? {
+        guard let content = try? await shareable(),
+              let display = content.displays.first(where: { $0.displayID == displayID(screen) }) else { return nil }
+        let ownApps = content.applications.filter { $0.processID == getpid() }
+        guard let now = try? await capture(display: display, screen: screen, ownApps: ownApps, longEdge: CGFloat(longEdge)),
+              let grey = grey(now) else { return nil }
+        return Shell.Look(width: now.width, height: now.height, grey: grey, frame: screen.frame)
+    }
+
+    /// The same look taken from a screenshot already in hand, scaled to `longEdge`.
+    static func look(of image: CGImage, longEdge: Int, frame: CGRect) -> Shell.Look? {
+        let scale = min(1, CGFloat(longEdge) / CGFloat(max(image.width, image.height)))
+        let w = max(1, Int((CGFloat(image.width) * scale).rounded())), h = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        guard let grey = grey(image, width: w, height: h) else { return nil }
+        return Shell.Look(width: w, height: h, grey: grey, frame: frame)
+    }
+
+    /// `image` as grey bytes, row by row from the top, at its own size or another.
+    private static func grey(_ image: CGImage, width: Int? = nil, height: Int? = nil) -> [UInt8]? {
+        let w = width ?? image.width, h = height ?? image.height
         var buf = [UInt8](repeating: 0, count: w * h)
         let ok = buf.withUnsafeMutableBytes { raw -> Bool in
             guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
             else { return false }
+            ctx.interpolationQuality = .medium
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }

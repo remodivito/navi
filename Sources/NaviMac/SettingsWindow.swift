@@ -88,7 +88,7 @@ final class SettingsWindow: NSWindow {
             row("Connection details", control: button("Open…") { app.showConnection() }),
         ]))
 
-        // Asking: the shortcut, typing and talking.
+        // Asking: the shortcut and the typing key.
         let trigger = TapTrigger.Mode(rawValue: s.typeTrigger) ?? .rightOption
         let asking = [
             row("Shortcut", detail: Hotkey.isTaken(keyCode: s.hotkeyCode, modifiers: s.hotkeyMods)
@@ -99,20 +99,20 @@ final class SettingsWindow: NSWindow {
                     app.setTypeTrigger(TapTrigger.Mode.allCases[i]); Self.refresh()
                 }),
         ]
-        // Voice (talking, reading aloud) is off while Navi is text-first: no switches for it.
         stack.addArrangedSubview(card("ASKING", asking))
 
         stack.addArrangedSubview(card("ON SCREEN", [
             row("Show Navi's light", detail: "The light that follows the pointer", control: toggle(s.buddy) { app.setBuddy($0) }),
         ]))
 
-        let allowed = OnboardingWindow.permissions.filter { $0.pane != "Privacy_SpeechRecognition" && $0.pane != "Privacy_Microphone" }
-            .allSatisfy { $0.granted() }
+        let allowed = OnboardingWindow.allGranted
         stack.addArrangedSubview(card("PRIVACY", [
             row("Send app and document context", detail: "The app's name, its window and a short excerpt",
                 control: toggle(s.context) { s.context = $0 }),
             row("Let Claude look at your Mac", detail: "Read-only: installed apps, files you mention, your past conversations. Keys and passwords are off limits.",
                 control: toggle(s.readFiles) { s.readFiles = $0; app.newConversation() }),
+            row("Look up pictures for sketches", detail: "Photos from Wikipedia and Wikimedia Commons, molecules from PubChem, searched with a few words, never your screen",
+                control: toggle(s.lookUpOnline) { s.lookUpOnline = $0 }),
             row("Permissions", detail: "Screen Recording and Accessibility", control: allowed ? chip("All on") : button("Set up…") { app.showSetup() }),
             row("History", detail: "Your conversations from the last 7 days", control: button("Open…") { HistoryWindow.show() }),
         ]))

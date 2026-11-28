@@ -22,7 +22,7 @@ enum ContextBench {
                 let conv = Conversation()
                 conv.mode = mode
                 conv.history = nil
-                try? await Task.sleep(nanoseconds: 3_000_000_000)   // the user pressing and talking
+                try? await Task.sleep(nanoseconds: 3_000_000_000)   // the user pressing and typing
                 var lesson: Walkthrough?
                 let questions = ["Where is the Wi-Fi status in the menu bar?", "no, the other one, the battery",
                                  "and what about the clock?", "why is that one on the right?"]
@@ -47,7 +47,7 @@ enum ContextBench {
                     do {
                         let reply = try await conv.send(content, kind: kind, via: cli) { _ in }
                         let label = TagParser.parse(reply).annotations.compactMap { a -> String? in
-                            if case .target(_, _, let l, _) = a { return l } else { return nil }
+                            if case .target(_, _, let l, _, _, _) = a { return l } else { return nil }
                         }.first
                         lesson?.record("Clicked \"\(label ?? "the target")\"")
                         let st = cli.lastStats ?? TurnStats(usage: nil)

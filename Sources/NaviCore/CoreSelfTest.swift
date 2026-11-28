@@ -29,6 +29,9 @@ public enum CoreSelfTest {
 
         let inline = TagParser.parse("Look here [POINT:1,2:a] and there [SHAPE:line:0,0;9,9].")
         check("inline tags keep order and tidy spacing", inline.annotations.count == 2 && inline.text == "Look here and there.")
+        check("a Vim command keeps its space: \"Type :w\", not \"Type:w\"",
+              TagParser.parse("Type :w and press Enter. [STEP:type:the vim window]").text == "Type :w and press Enter."
+                && TagParser.parse("Then type :wq to save, or .vimrc [POINT:1,2:x] .").text == "Then type :wq to save, or .vimrc.")
 
         let screens = TagParser.parse("[POINT:10,20:Save:screen2]\n[TARGET:5,6,30:screen3]\n[POINT:1,1:screen 2]")
         check("screen suffix with label", screens.annotations.first == .point(CGPoint(x: 10, y: 20), label: "Save", screen: 2))
@@ -51,6 +54,11 @@ public enum CoreSelfTest {
         check("hover with default radius 74", hh.annotations.count > 1 && hh.annotations[1] == .hover(CGPoint(x: 5, y: 6), radius: 74, label: "menu", screen: 0))
         check("target with default radius 74", hh.annotations.count > 2 && hh.annotations[2] == .target(CGPoint(x: 7, y: 8), radius: 74, label: "save", screen: 0))
         check("POINT:none and label-less HIGHLIGHT draw nothing", hh.annotations.count == 3)
+        let boxed = TagParser.parse("[TARGET:400,200,600,40:Renderer] [HOVER:10,10,20,30:menu] [TARGET:1,2,0,40:bad] [QUIZ:1,2,3,4:q]")
+        check("a four-number TARGET is a box, its point the centre",
+              boxed.annotations.first == .target(CGPoint(x: 700, y: 220), radius: 300, label: "Renderer", screen: 0, box: CGSize(width: 600, height: 40))
+              && boxed.annotations.count > 1 && boxed.annotations[1] == .hover(CGPoint(x: 20, y: 25), radius: 15, label: "menu", screen: 0, box: CGSize(width: 20, height: 30)))
+        check("a box with no width, or a four-number QUIZ, is no tag", boxed.annotations.count == 2)
 
         // Beats: tag-first lines, text-then-tag, a plain tail
         let beats = TagParser.beats("[TARGET:120,210,40:add] Click Add Modifier.\n[POINT:5,6:knob] Then this knob.\nThat's it.")
@@ -105,6 +113,10 @@ public enum CoreSelfTest {
         check("explain intent", Tutor.wantsExplanation("Explain what I'm looking at") && Tutor.wantsExplanation("how does this work?")
             && !Tutor.wantsExplanation("where is the save button"))
         check("one highlight is too thin", Tutor.explanationGap("[HIGHLIGHT:1,2,3,4:x] It's a chat.") != nil)
+        check("a sketch is a drawn explanation, and a reply ending on a question isn't redone", Tutor.explanationGap(
+            "[SKETCH:bits]<<<\nconst a = box(20, 100, \"A\")\n>>>\nThey collide when the bits overlap.") == nil
+            && Tutor.explanationGap("[HIGHLIGHT:1,2,3,4:x] It's a chat.\n[TRY:predict] Do they collide?") == nil
+            && Tutor.explanationGap("[HIGHLIGHT:1,2,3,4:x] It's a chat. Which one sends it?") == nil)
         check("frame, parts and a connector pass", Tutor.explanationGap(
             "[HIGHLIGHT:0,0,100,100:app] The app.\n[SHAPE:circle:10,10;20,10:a] A part.\n[SHAPE:arrow:10,10;50,50:to b] Leads here.") == nil)
         check("only marking what's there is flagged", Tutor.explanationGap(
@@ -132,7 +144,6 @@ public enum CoreSelfTest {
         // The owl
         let soon = Date().addingTimeInterval(1)
         check("a reaction shows over the state", Owl.resolve(state: .thinking, reaction: (.happy, soon), now: Date()) == .happy)
-        check("listening is never interrupted", Owl.resolve(state: .listening, reaction: (.happy, soon), now: Date()) == .listening)
         check("a finished reaction gives way", Owl.resolve(state: .idle, reaction: (.happy, Date().addingTimeInterval(-1)), now: Date()) == .idle)
         check("every mood draws a full owl", Owl.Mood.allCases.allSatisfy { m in [0, 0.7, 2.3].allSatisfy { t in
             let f = Owl.frame(m, at: t); return f.grid.count == 11 && f.grid.allSatisfy { $0.count == 12 } } })
@@ -153,13 +164,50 @@ public enum CoreSelfTest {
         check("anchors never show", tour.first?.text == "Each strip has gain at the top, pan below it." && !TagParser.parse("See [@1,2]here.").text.contains("@"))
         check("a half-streamed anchor is hidden", TagParser.beats("Look at [@97,8").first?.text == "Look at")
 
+        // Matching colours: the reply declares its things, and marks the words that name them
+        check("NAMES is read, lowercased, capped at four and never shown",
+              TagParser.names("[NAMES:A | b |c| d | e]\n[POINT:1,2:a] Here.") == ["a", "b", "c", "d"]
+              && TagParser.beats("[NAMES:a | b]\n[POINT:1,2:a] Here.").first?.text == "Here."
+              && !TagParser.parse("[NAMES:a | b] [POINT:1,2:a] Here.").text.contains("NAMES"))
+        check("a NAMES after the first drawing is ignored", TagParser.names("[POINT:1,2:a] Here. [NAMES:a | b]") == nil
+              && TagParser.names("[TOPIC:Pythagoras] [NAMES:a | b] [POINT:1,2:a] Here.") == ["a", "b"])
+        let refs = TagParser.beats("[SHAPE:line:1,1;2,2:a] Side [=a]a meets a right angle, and [=side b] b too.").first
+        check("[=name] marks the word it's on, or the next", refs?.refs == [Beat.Ref(word: 1, name: "a"), Beat.Ref(word: 7, name: "side b")]
+              && refs?.text == "Side a meets a right angle, and b too.")
+        check("references never show", !TagParser.parse("Side [=a]a is short.").text.contains("[=")
+              && TagParser.beats("Side [=a]a and [=b").first?.text == "Side a and"
+              && TagParser.beats("Side [=side a").first?.text == "Side")
+        check("a longer name colours the words that spell it", Tutor.refWords(TagParser.beats("The [=right angle]right angle. A [=c]c right").first!)
+              == [1: "right angle", 2: "right angle", 4: "c"])
+        let parts = Formula.parts("{demand: 120 − 3P} = {Supply:20 + 2P}")
+        check("named parts of working come out of the line", parts.text == "120 − 3P = 20 + 2P"
+              && parts.parts == [Formula.Part(location: 0, length: 8, name: "demand"), Formula.Part(location: 11, length: 7, name: "supply")]
+              && Formula.parts("a² + b² = c²").parts.isEmpty
+              && TagParser.parse("[WRITE:1,2:{demand: 120 − 3P} = {supply: 20 + 2P}]").annotations.first
+                == .write(CGPoint(x: 1, y: 2), text: "{demand:120 − 3P} = {supply:20 + 2P}", screen: 0))
+        let both = TagParser.beats("[HIGHLIGHT:1,2,300,400:mixer] The [=gain]gain at [@97,80] the [=fader]fader.").first
+        check("references and tour stops count the same words", both?.refs == [Beat.Ref(word: 1, name: "gain"), Beat.Ref(word: 4, name: "fader")]
+              && both?.stops == [Beat.Stop(word: 3, point: CGPoint(x: 97, y: 80))] && both?.text == "The gain at the fader.")
+
         // Mark mode: rough strokes become clean marks
         let loop = (0...36).map { i -> CGPoint in let a = Double(i) / 36 * 2 * .pi; return CGPoint(x: 300 + 60 * cos(a) + Double(i % 3), y: 300 + 40 * sin(a)) }
         check("a rough loop becomes a ring", Mark.tidy(loop)?.kind == .ring)
+        do {
+            // "Qd = 120 − 3P" on a slide, y up: Claude's line through its middle goes just under it.
+            let eq = CGRect(x: 360, y: 500, width: 170, height: 22)
+            let moved = Tutor.underline(CGPoint(x: 362, y: 511), CGPoint(x: 526, y: 511), lines: [eq])
+            check("underline: a flat line through a line of text goes just under it", moved?.0.y == 497 && moved?.1.y == 497 && moved?.0.x == 362)
+            check("underline: a line already under the text, a slanted one and one mostly off the text stay",
+                  Tutor.underline(CGPoint(x: 362, y: 495), CGPoint(x: 526, y: 495), lines: [eq]) == nil
+                  && Tutor.underline(CGPoint(x: 888, y: 372), CGPoint(x: 1333, y: 697), lines: [eq]) == nil
+                  && Tutor.underline(CGPoint(x: 500, y: 511), CGPoint(x: 700, y: 511), lines: [eq]) == nil)
+        }
         check("a flat straight stroke is an underline", Mark.tidy((0...20).map { CGPoint(x: 100 + Double($0) * 8, y: 200 + Double($0 % 2)) })?.kind == .underline)
         check("a stroke that goes somewhere is an arrow", Mark.tidy((0...20).map { CGPoint(x: 100 + Double($0) * 6, y: 200 + Double($0) * 5) })?.kind == .arrow)
         check("a tap is a point", Mark.tidy([CGPoint(x: 50, y: 50), CGPoint(x: 52, y: 51)])?.kind == .point)
-        check("a zigzag is a scribble", Mark.tidy((0...40).map { CGPoint(x: 100 + Double($0 % 2) * 60, y: 100 + Double($0)) })?.kind == .scribble)
+        let zigzag = Mark.tidy((0...40).map { CGPoint(x: 100 + Double($0 % 2) * 60, y: 100 + Double($0)) })
+        check("a zigzag is a highlighted area, and is called that", zigzag?.kind == .scribble && zigzag?.verb == "highlighted"
+              && zigzag?.describe(1, pixel: { $0 }, elements: []).hasPrefix("1: highlighted the area") == true)
         check("nothing is no mark", Mark.tidy([]) == nil)
         // Sign-in failures say what to do
         check("an expired Claude Code sign-in is recognised", ConnectionProblem(cliText: "Failed to authenticate: OAuth session expired and could not be refreshed") == .signInExpired)
@@ -206,10 +254,23 @@ public enum CoreSelfTest {
         check("a Space change to elsewhere pauses", react(.space, app: false) == .pause)
         check("a click elsewhere in the app looks again", react(.miss, app: true) == .look)
         check("looks stop after three", react(.miss, app: true, looks: 3) == .ignore)
-        check("a click in another app pauses", react(.miss, app: false) == .pause)
+        check("a click in another app leaves the step waiting (its coming forward decides)", react(.miss, app: false) == .ignore)
+        check("switching to an app beside, with the step still in sight, leaves it waiting",
+              Tutor.reaction(to: .switched, inLessonApp: false, onLessonScreen: true, paused: false, looks: 0, stepShowing: true) == .ignore)
 
         // A dialog over the step
         typealias W = Tutor.ScreenWindow
+        do {
+            let left = W(id: 1, pid: 50, layer: 0, bounds: CGRect(x: 0, y: 25, width: 720, height: 875), name: "MuJoCo")
+            let right = W(id: 2, pid: 60, layer: 0, bounds: CGRect(x: 720, y: 25, width: 720, height: 875), name: "Ghostty")
+            let big = W(id: 3, pid: 60, layer: 0, bounds: CGRect(x: 0, y: 25, width: 1440, height: 875), name: "Ghostty")
+            let menu = W(id: 4, pid: 70, layer: 25, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900), name: "Menubar")
+            let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            check("showing: an app beside the one in front can still be seen", Tutor.isShowing(50, within: display, in: [menu, right, left]))
+            check("showing: a window covered by another can't", !Tutor.isShowing(50, within: display, in: [big, left]))
+            check("showing: an app on another display isn't showing on this one",
+                  !Tutor.isShowing(50, within: CGRect(x: 1440, y: 0, width: 1440, height: 900), in: [left]))
+        }
         let main = W(id: 1, pid: 50, layer: 0, bounds: CGRect(x: 0, y: 0, width: 1200, height: 800), name: "QGIS")
         let dialog = W(id: 2, pid: 50, layer: 0, bounds: CGRect(x: 300, y: 200, width: 600, height: 400), name: "Data Source Manager")
         let aside = W(id: 3, pid: 50, layer: 0, bounds: CGRect(x: 900, y: 600, width: 200, height: 100), name: "Aside")
@@ -225,17 +286,6 @@ public enum CoreSelfTest {
         check("a new window elsewhere isn't", over([aside, main]) == nil)
         check("tooltips, menus and our own windows aren't", over([tip, menu, ours, main]) == nil)
         check("a system alert over the step is seen", over([alert, main]) == alert)
-        var watch = Tutor.DialogWatch(baseline: [1])
-        let t = Date()
-        let first = watch.sample([dialog, main], centre: centre, ownPID: 99, now: t)
-        let early = watch.sample([dialog, main], centre: centre, ownPID: 99, now: t.addingTimeInterval(0.5))
-        let reported = watch.sample([dialog, main], centre: centre, ownPID: 99, now: t.addingTimeInterval(1.0))
-        let again = watch.sample([dialog, main], centre: centre, ownPID: 99, now: t.addingTimeInterval(1.5))
-        check("a dialog is reported after it stays 0.8 s, once", first == nil && early == nil && reported == dialog && again == nil)
-        var flick = Tutor.DialogWatch(baseline: [1])
-        _ = flick.sample([dialog, main], centre: centre, ownPID: 99, now: t)
-        _ = flick.sample([main], centre: centre, ownPID: 99, now: t.addingTimeInterval(0.5))
-        check("a window that flickers away starts the wait again", flick.sample([dialog, main], centre: centre, ownPID: 99, now: t.addingTimeInterval(1.0)) == nil)
 
         // Slow apps
         check("settle starts at 4 s", Tutor.settleTimeout(remembered: nil) == 4)
@@ -269,6 +319,45 @@ public enum CoreSelfTest {
         let ring = Sketch.polyline(.circle, [CGPoint(x: 100, y: 100), CGPoint(x: 140, y: 100)], sketchy: false)
         let radii = ring.map { hypot($0.x - 100, $0.y - 100) }
         check("circle polyline stays on its radius", radii.allSatisfy { $0 > 37 && $0 < 41 })
+        // A ring given a box: three points, and a loop that hugs the box.
+        let save = CGRect(x: 360, y: 285, width: 80, height: 30)
+        check("RING parses as a ring round its box",
+              TagParser.parse("[RING:360,285,80,30:save] Here.").annotations.first == .shape(.circle, Sketch.ring(save), label: "save", screen: 0))
+        check("a circle written with a box is that ring too",
+              TagParser.parse("[SHAPE:circle:360,285,80,30:save] Here.").annotations.first == .shape(.circle, Sketch.ring(save), label: "save", screen: 0))
+        check("RING needs a real box", TagParser.parse("[RING:360,285,0,30:save] Here.").annotations.isEmpty
+              && TagParser.parse("[RING:360,285:save] Here.").annotations.isEmpty)
+        check("RING's tag is stripped from the words", TagParser.beats("[RING:360,285,80,30:save] Here.").first?.text == "Here.")
+        check("a ring's box comes back from its points", Sketch.ringBox(Sketch.ring(save)) == save && Sketch.ringBox([.zero, .zero]) == nil)
+        for (name, box) in [("a line of text", CGRect(x: 380, y: 530, width: 610, height: 32)), ("a button", CGRect(x: 1040, y: 136, width: 128, height: 25)),
+                            ("an icon", CGRect(x: 594, y: 172, width: 40, height: 40)), ("a tall part", CGRect(x: 882, y: 434, width: 90, height: 150)),
+                            ("a panel", CGRect(x: 100, y: 100, width: 400, height: 300))] {
+            let loop = Sketch.polyline(.circle, Sketch.ring(box), sketchy: false)
+            let reach = box.insetBy(dx: -20, dy: -20)
+            check("a ring round \(name) stays within 20 points of it", loop.allSatisfy { reach.contains($0) })
+            check("a ring round \(name) never cuts into it", loop.allSatisfy { !box.insetBy(dx: 1, dy: 1).contains($0) })
+            check("a ring round \(name) closes", loop.first.flatMap { a in loop.last.map { hypot(a.x - $0.x, a.y - $0.y) < 1 } } == true)
+            let drawn = Sketch.polyline(.circle, Sketch.ring(box), sketchy: true)
+            check("a sketched ring round \(name) stays near it and overlaps its start",
+                  drawn.allSatisfy { box.insetBy(dx: -26, dy: -26).contains($0) } && drawn.count > loop.count)
+        }
+        // A ring round a row of text (2026-11-23: on a terminal's 17 pt rows the loop struck through
+        // the lines above and below): tight, and steady.
+        let row = CGRect(x: 40, y: 811, width: 170, height: 18)
+        let tight = Sketch.polyline(.circle, Sketch.ring(row), sketchy: false)
+        check("a ring round a row of text stays in the gap between rows",
+              tight.allSatisfy { row.insetBy(dx: -4, dy: -3.5).contains($0) } && tight.allSatisfy { !row.insetBy(dx: 1, dy: 1).contains($0) })
+        check("a ring round a row of text is drawn steady: no wobble, no overlap at the join",
+              Sketch.isThinRing(.circle, Sketch.ring(row)) && Sketch.polyline(.circle, Sketch.ring(row), sketchy: true) == tight)
+        check("a ring round a button or an icon is still drawn by hand",
+              !Sketch.isThinRing(.circle, Sketch.ring(CGRect(x: 1040, y: 136, width: 128, height: 25)))
+              && !Sketch.isThinRing(.line, [.zero, CGPoint(x: 60, y: 0)]))
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let edged = Sketch.ringBox(CGRect(x: 0, y: 811, width: 170, height: 18), keptOn: screen)
+        check("a ring at the screen's edge is pulled in so its loop stays on the screen",
+              Sketch.polyline(.circle, Sketch.ring(edged), sketchy: false).allSatisfy { screen.insetBy(dx: 1.5, dy: 1.5).contains($0) }
+              && edged.maxX == 170 && edged.minY == 811)
+        check("a ring away from the edges keeps its box", Sketch.ringBox(row, keptOn: screen) == row)
         let line = Sketch.polyline(.line, [CGPoint(x: 0, y: 0), CGPoint(x: 60, y: 0)], sketchy: true)
         let wobbled = Sketch.jitter(line, seed: 42)
         check("jitter is small", zip(line, wobbled).allSatisfy { abs($0.y - $1.y) < 3.5 && abs($0.x - $1.x) < 3.5 })
@@ -313,7 +402,32 @@ public enum CoreSelfTest {
         try? Data([1]).write(to: shotDir.appendingPathComponent("notes.json"))
         check("release builds delete leftover screenshots, and only screenshots",
               History.purgeScreenshots(in: tmp) == 1 && FileManager.default.fileExists(atPath: shotDir.appendingPathComponent("notes.json").path))
+        // Opening the History (as every check and debug tool does) never deletes a picture, in any
+        // build; only the app's own launch call does, and only outside development.
+        try? Data([1]).write(to: shotDir.appendingPathComponent("2-1.jpg"))
+        let opened = History(folder: tmp)
+        check("opening the History leaves screenshots alone",
+              FileManager.default.fileExists(atPath: shotDir.appendingPathComponent("2-1.jpg").path))
+        check("the app's launch clears leftover screenshots only outside development",
+              opened.clearLeftoverScreenshots() == (History.keepsScreenshots ? 0 : 1)
+              && FileManager.default.fileExists(atPath: shotDir.appendingPathComponent("2-1.jpg").path) == History.keepsScreenshots)
         try? FileManager.default.removeItem(at: tmp)
+
+        // A typing step's ask, and how it ended
+        check("typing ask: the sentence that asks, not the explanation before it",
+              Tutor.typingAsk("You started nvim with no file. Neovim works out a file's type when it opens it. Press Escape, then type :e and press Return to reopen the file.")
+              == "Press Escape, then type :e and press Return to reopen the file.")
+        check("typing ask: a version number or a file name doesn't split it",
+              Tutor.typingAsk("NVIM v0.12.6 is running. Type :e train_ckpt.py and press Return.") == "Type :e train_ckpt.py and press Return.")
+        check("typing ask: with nothing that asks, the last sentence; and it's kept short",
+              Tutor.typingAsk("The file is open. Carry on.") == "Carry on." && Tutor.typingAsk(String(repeating: "type more ", count: 40)).count == 158)
+        check("typed end: Return last, Return alone, typed on after Return, no Return",
+              Tutor.typedEnd(keys: 4, returns: 1, endedOnReturn: true) == .returned(only: false)
+              && Tutor.typedEnd(keys: 1, returns: 1, endedOnReturn: true) == .returned(only: true)
+              && Tutor.typedEnd(keys: 5, returns: 1, endedOnReturn: false) == .typedOn
+              && Tutor.typedEnd(keys: 3, returns: 0, endedOnReturn: false) == .noReturn)
+        check("typed log: with nothing known of the ask, it still says what was seen",
+              Tutor.typedLog(asked: nil, end: .returned(only: false)) == "They typed and pressed Return.")
 
         // Formulas transforming in place
 

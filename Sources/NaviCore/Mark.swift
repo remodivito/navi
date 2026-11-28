@@ -5,9 +5,10 @@ import CoreGraphics   // CGPoint and CGRect; on Windows and Linux they come with
 
 /// Something the user marked on screen in Mark mode, tidied into a clean
 /// shape: a rough loop becomes a ring, a flat stroke an underline, a stroke
-/// with direction an arrow, a tap a dot. Clean shapes say exactly what was
-/// meant, to the user and to Claude. In the shell's global points (AppKit's on
-/// the Mac); drawing it and burning it into a screenshot are the shell's job.
+/// with direction an arrow, a tap a dot, back-and-forth strokes a highlighted
+/// box. Clean shapes say exactly what was meant, to the user and to Claude. In
+/// the shell's global points (AppKit's on the Mac); drawing it and burning it
+/// into a screenshot are the shell's job.
 public struct Mark: Equatable {
     public enum Kind: String { case ring, underline, arrow, point, scribble }
 
@@ -29,7 +30,7 @@ public struct Mark: Equatable {
         case .underline: return "underlined"
         case .arrow: return "arrow"
         case .point: return "tapped"
-        case .scribble: return "scribbled"
+        case .scribble: return "highlighted"
         }
     }
 
@@ -68,7 +69,7 @@ public struct Mark: Equatable {
         var s: String
         switch kind {
         case .ring: s = "\(n): circled the area \(box)"
-        case .scribble: s = "\(n): scribbled over the area \(box)"
+        case .scribble: s = "\(n): highlighted the area \(box)"
         case .underline: s = "\(n): underlined from (\(Int(a.x)), \(Int(a.y))) to (\(Int(b.x)), \(Int(b.y)))"
         case .arrow: s = "\(n): drew an arrow from (\(Int(a.x)), \(Int(a.y))) to (\(Int(b.x)), \(Int(b.y)))"
         case .point: s = "\(n): tapped (\(Int(a.x)), \(Int(a.y)))"

@@ -4,19 +4,28 @@ import QuartzCore
 /// Navi's words: a small pane of Liquid Glass (a dark visual-effect pane
 /// before macOS 26) that travels beside the light,
 /// lit on the corner nearest it and joined to it by a fine thread of its
-/// colour. Spoken sentences are laid out in full straight away as a faint
-/// ghost, so the pane doesn't grow word by word, and each word lights up as
-/// the voice reaches it, arriving in Navi's colour and cooling to white. The words that name
-/// the thing on screen keep a little of that colour, matching the mark.
-/// It rides with the companion, but it is never a speech balloon with a tail:
-/// the light is the speaker.
+/// colour. Each word lights up arriving in Navi's colour and cooling to white.
+/// The words that name the thing on screen keep a little of that colour,
+/// matching the mark. It rides with the companion, but it is never a balloon
+/// with a tail: the words come from the light.
 final class Caption {
-    enum Style { case answer, status, listening }
+    enum Style { case answer, status }
 
     /// Where Navi is and what colour its light is, or nil when it's hidden.
     var bloom: (() -> (point: NSPoint, tint: NSColor)?)?
     /// What's drawn on screen (global points), so the words don't cover it.
     var keepClear: (() -> [NSRect])?
+    /// How much of a rect (global points) has something to read in it, 0 to 1: the words
+    /// settle on empty space rather than over the code or page being worked on.
+    var ink: ((NSRect) -> CGFloat)? = { InkMap.busy(in: $0) }
+    /// The calm pane (2026-11-19): one width per answer, one place per answer unless it would
+    /// cover something, size and place moving as one. Off, it's the pane as it was, for the
+    /// film to measure against (`--caption-film`).
+    static var calm = true
+    /// Windows that are never seen (the film runs while the Mac is in use).
+    static var unseen = false
+    /// The widest this answer's words have been: the pane doesn't narrow between sentences.
+    private var widthFloor: CGFloat = 0
 
     private let panel: AnswerPanel
     private let root = NSView()
@@ -29,13 +38,11 @@ final class Caption {
     private let thread = CAShapeLayer()
 
     private struct Word { let text: String; let key: String; let layer: CATextLayer; var lit: Bool; let named: Bool; var colour: NSColor? = nil }
-    /// The colour bound to the thing this sentence names (explanations), if any.
-    private var namedColour: NSColor?
+    /// This sentence's words that name a declared thing, by index, in its colour.
+    private var wordColours: [Int: NSColor] = [:]
     private var items: [Word] = []
     private(set) var style = Style.answer
-    private var voiced = false
     private var revealTimer: Timer?
-    private var lastLit = Date()
 
     // Placement, in global AppKit points.
     private var origin = NSPoint.zero         // the glass's bottom-left, on a soft spring
@@ -47,6 +54,8 @@ final class Caption {
     private var placed = false
     /// Whether the caption is on screen (floating or in the notch).
     var isShowing: Bool { placed }
+    /// The pane on screen now (global points), or nil when it's hidden.
+    var paneFrame: NSRect? { placed && panel.isVisible ? NSRect(origin: origin, size: isDocked ? dockedSize : size) : nil }
     private var tick: Timer?
     private var still = 0
     private var lastNavi = NSPoint.zero
@@ -54,7 +63,10 @@ final class Caption {
     private var doneTime = Date.distantPast
     private let prior = CATextLayer()         // what was said before, faded above
     private var history: [String] = []        // this answer's earlier sentences
+    private var carryWords = true             // false: the words showing don't go faded above the next ones
     private var hold: NSPoint?                // where it sits while there's text to read
+    private var pinned: NSRect?               // a lesson step's ring: the words sit beside it (`pin`)
+    private var pinSide: Int?                 // which side of the ring, chosen once per ring
     private var dockScreen: NSScreen?         // set once a long answer moves into the notch
     private var dockTimer: Timer?
     private var priorHeight: CGFloat = 0
@@ -75,6 +87,10 @@ final class Caption {
     private let threadFade = CAGradientLayer()   // bright at the light, softer at the pane
     private var mouseWatch: [Any] = []
     private var shownGen = 0
+    /// The × on a finished answer. It has a small window of its own over the pane's corner:
+    /// the pane lets clicks through to their app, and this mustn't.
+    private let closePanel: NSPanel
+    let closeButton = CloseButton()
 
     // Sizes from the design tokens (Look.caption).
     static let maxWidth = CGFloat(Look.caption.maxWidth)
@@ -86,7 +102,6 @@ final class Caption {
     static let lineHeight = CGFloat(Look.caption.lineHeight)
     static let dockWidth = CGFloat(Look.caption.dockWidth)
     static let priorFont = Look.ui(CGFloat(Look.caption.priorFontSize))
-    static let ghost = Float(Look.caption.ghost)
 
     init() {
         panel = AnswerPanel(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: [.borderless, .nonactivatingPanel],
@@ -95,11 +110,29 @@ final class Caption {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.becomesKeyOnlyIfNeeded = true   // a chip click mustn't take the keys from their app
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.contentView = root
         root.wantsLayer = true
         root.alphaValue = 0
+        if Self.unseen { panel.alphaValue = 0 }
+        closePanel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.closeSize), styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: true)
+        closePanel.isOpaque = false
+        closePanel.backgroundColor = .clear
+        closePanel.hasShadow = false
+        closePanel.ignoresMouseEvents = false   // said outright: its clear corners take the click too
+        closePanel.becomesKeyOnlyIfNeeded = true
+        closePanel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)   // over the pane
+        closePanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        closePanel.contentView = closeButton
+        // A fresh look at the screen: if what they've typed since now lies under the words, move.
+        NotificationCenter.default.addObserver(forName: InkMap.changed, object: nil, queue: .main) { [weak self] _ in self?.nudge() }
+        closeButton.onClick = { [weak self] in
+            guard let self, self.canClose else { return }
+            self.onClose?()
+        }
 
         sheen.wantsLayer = true
         let s = sheen.layer!
@@ -148,6 +181,8 @@ final class Caption {
         answerRow.onSubmit = { [weak self] text in self?.onAnswer?(text) }
         answerRow.onHelp = { [weak self] help in self?.onHelp?(help) }
         answerRow.onCancel = { [weak self] in self?.onAnswerCancel?() }
+        answerRow.onStop = { [weak self] in self?.onStop?() }
+        answerRow.onChoice = { [weak self] c in self?.onChoice?(c) }
         offerRow.isHidden = true
         root.addSubview(offerRow)
         linkButton.isHidden = true
@@ -163,29 +198,195 @@ final class Caption {
     private let answerRow = AnswerRow()
     /// Whether the answer line is open (the caption stays up while it is).
     private(set) var answering = false
+    /// The line is resting under the words: how to reply, not taking the keys.
+    private var resting = false
+    /// The line's height under the words, open or resting.
+    private var rowHeight: CGFloat { answering ? AnswerRow.height : resting ? answerRow.preferredHeight : 0 }
     /// A file offered for download is showing under the words (its buttons take clicks).
     private(set) var offering = false
     let offerRow = OfferRow()
     /// Anything under the words that takes clicks keeps the caption up and solid.
-    private var holding: Bool { answering || offering }
+    private var holding: Bool { answering || offering || waiting }
     var onAnswer: ((String) -> Void)?
     var onHelp: ((AnswerRow.Help) -> Void)?
     var onAnswerCancel: (() -> Void)?
+    /// Stop, on the reply line: everything stops, as Esc used to.
+    var onStop: (() -> Void)?
+
+    // MARK: Closing a finished answer
+
+    /// × on a finished answer: it and its marks go now instead of on the timer. The
+    /// conversation stays; Stop and Esc are what end a lesson.
+    var onClose: (() -> Void)?
+    /// The answer showing has finished (and isn't a lesson step held until it's taken).
+    private var finished = false
+    /// Whether the × shows. A lesson step, the chips, an answer line and a download offer
+    /// have their own ways out; words still arriving have Esc.
+    var canClose: Bool {
+        Self.closes(showing: placed && !collapsing && style == .answer && !items.isEmpty, finished: finished, holding: holding)
+    }
+    static func closes(showing: Bool, finished: Bool, holding: Bool) -> Bool { showing && finished && !holding }
+    /// Whether the × is up now.
+    var closeShowing: Bool { closePanel.isVisible }
+    var closeFrame: NSRect { closePanel.frame }
+    static let closeSize = NSSize(width: 22, height: 22)
+
+    /// Where the × sits on the pane (`card`, in screen points): in the top right corner's
+    /// padding, or docked, at the end of the first line under the menu bar.
+    static func closeFrame(card: NSRect, docked: Bool, topInset: CGFloat) -> NSRect {
+        let c = NSPoint(x: card.maxX - (docked ? 14 : 12), y: card.maxY - (docked ? topInset + 9 : 12))
+        return NSRect(x: c.x - closeSize.width / 2, y: c.y - closeSize.height / 2, width: closeSize.width, height: closeSize.height)
+    }
+
+    #if DEBUG
+    /// Draws the pane as it stands into `ctx` (the screen `screen`, bottom-left origin, in
+    /// points), words fully lit: for the film (`CaptionFilm`), whose windows are never seen.
+    func filmDraw(in ctx: CGContext, screen: NSRect) {
+        guard placed else { return }
+        for w in items { w.layer.removeAllAnimations(); w.layer.opacity = 1 }
+        let card = NSRect(origin: origin, size: isDocked ? dockedSize : size).offsetBy(dx: -screen.minX, dy: -screen.minY)
+        let r = min(Self.radius, card.width / 2, card.height / 2)
+        ctx.saveGState()
+        ctx.addPath(CGPath(roundedRect: card, cornerWidth: r, cornerHeight: r, transform: nil))
+        ctx.setFillColor(Look.Pane.fill.cgColor)
+        ctx.fillPath()
+        ctx.addPath(CGPath(roundedRect: card, cornerWidth: r, cornerHeight: r, transform: nil))
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.25).cgColor)
+        ctx.strokePath()
+        ctx.clip(to: card)
+        for layer in [prior, words] where !layer.isHidden {
+            ctx.saveGState()
+            ctx.translateBy(x: card.minX + layer.frame.minX, y: card.minY + layer.frame.minY)
+            layer.render(in: ctx)
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+    }
+    #endif
+
+    /// Puts the × on the pane's corner, or takes it away.
+    private func syncClose() {
+        guard canClose else {
+            if closePanel.isVisible { closePanel.orderOut(nil) }
+            return
+        }
+        let card = Self.pixelSnapped(NSRect(origin: origin, size: isDocked ? dockedSize : size), scale: panel.backingScaleFactor)
+        let f = Self.closeFrame(card: card, docked: isDocked, topInset: topInset)
+        if closePanel.frame != f { closePanel.setFrame(f, display: false) }
+        guard !closePanel.isVisible, !Self.unseen else { return }
+        closeButton.backed = fadedTo < 0.99
+        closePanel.alphaValue = 0
+        closePanel.orderFrontRegardless()
+        Fade.window(closePanel, to: 1, over: Buddy.reduceMotion ? 0 : Look.Motion.base, name: "The answer's ×")
+    }
 
     /// Opens the answer line under the question showing now and takes the keys,
     /// without bringing Navi's app forward.
-    func takeAnswer() {
-        guard placed, style == .answer, !items.isEmpty else { return }
+    func takeAnswer() { openLine(.practice) }
+
+    /// The same line for a reply at any point (the Navi key): Stop in place of Hint and Show me.
+    @discardableResult
+    func takeReply() -> Bool { openLine(.reply) }
+
+    /// Under the words, how to reply, without taking the keys.
+    func restLine() {
+        guard placed, style == .answer || waiting, !items.isEmpty, !answering, !offering else { return }
+        resting = true
+        answerRow.mode = .rest(Self.replyHint)
+        answerRow.isHidden = false
+        layout()
+    }
+
+    /// "Tap right ⌥ to reply", for the key they've set.
+    private static var replyHint: String {
+        let mode = TapTrigger.Mode(rawValue: Settings.shared.typeTrigger) ?? .rightOption
+        return "\(mode == .off ? Settings.shared.hotkeyLabel : mode.title) to reply"
+    }
+
+    // MARK: A lesson waiting on them
+
+    /// A lesson waiting on them: chips under the words (and the reply hint above them).
+    private(set) var waiting = false
+    /// Waiting because they left the lesson's app: it sits in the notch, and goes with the chips.
+    private var waitAway = false
+    var onChoice: ((Shell.PauseChoice) -> Void)?
+
+    /// The lesson waits with I did it · Show me again · I'm stuck · Stop under the words.
+    /// Beside the work, the words already up stay; `away`, the sentence moves to the top of `screen`.
+    func wait(kicker: String, text: String, away: Bool, on screen: NSScreen) {
+        waiting = true
+        waitAway = away
+        if away {
+            pin(to: nil)
+            hold = NSPoint(x: screen.frame.midX, y: screen.frame.maxY - 120)
+            show(text, style: .answer, at: hold!)
+        } else if !placed || items.isEmpty {
+            show(text, style: .answer, at: hold ?? bloomPoint)
+        }
+        setKicker(kicker)
+        answerRow.choices = Shell.PauseChoice.allCases
+        if !answering {
+            resting = true
+            answerRow.mode = .rest(Self.replyHint)
+            answerRow.isHidden = false
+        }
+        stopWatching()
+        dockTimer?.invalidate()
+        panel.ignoresMouseEvents = false
+        layout()
+        if away { dock() }
+    }
+
+    /// The lesson carries on (or ends): the chips go. Waiting at the top, the words go too.
+    func endWait() {
+        guard waiting else { return }
+        waiting = false
+        answerRow.choices = []
+        if waitAway {
+            waitAway = false
+            hide()
+            return
+        }
+        if resting, !answering {
+            resting = false
+            answerRow.isHidden = true
+        }
+        if !holding && !linking { panel.ignoresMouseEvents = true }
+        if placed { layout() }
+    }
+
+    @discardableResult
+    private func openLine(_ mode: AnswerRow.Mode) -> Bool {
+        guard placed, style == .answer, !items.isEmpty else { return false }
+        // Open already (the Navi key tapped again mid-sentence): the words typed stay (2026-11-19).
+        let wasOpen = answering
+        resting = false
+        if answerRow.mode != mode { answerRow.mode = mode }
         answering = true
         stopWatching()
         dockTimer?.invalidate()
-        answerRow.reset()
+        if !wasOpen { answerRow.reset() }
         answerRow.isHidden = false
         panel.ignoresMouseEvents = false
         layout()
         panel.makeKey()
-        panel.makeFirstResponder(answerRow.field)
+        if !(wasOpen && answerRow.field.currentEditor() != nil) {
+            panel.makeFirstResponder(answerRow.field)
+            // Taking the keys selects what's there, and the next key would replace it.
+            answerRow.field.currentEditor()?.selectedRange = NSRange(location: (answerRow.field.stringValue as NSString).length, length: 0)
+        }
+        return true
     }
+
+    /// What's typed on the line under the words (set by the checks, which have no keys to type with).
+    var lineText: String {
+        get { answerRow.field.stringValue }
+        set { answerRow.field.stringValue = newValue }
+    }
+    /// Something is typed on the open line under the words.
+    var lineTyped: Bool { answering && !lineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// The open line under the words has the keys.
+    var lineHasKeys: Bool { answering && panel.isKeyWindow }
 
     /// Shows a file offered for download under the sentence offering it. The caption
     /// stays up (and solid under the pointer) until it's answered or put away.
@@ -243,60 +444,54 @@ final class Caption {
         guard offering else { return }
         offering = false
         offerRow.isHidden = true
-        if !answering && !linking { panel.ignoresMouseEvents = true }
+        if !holding && !linking { panel.ignoresMouseEvents = true }
         if placed { layout() }
     }
 
     /// Closes the answer line (sent, cancelled, or the caption going away).
     func endAnswer() {
+        if resting, !answering {
+            if waiting { return }   // the chips stay until the lesson carries on
+            resting = false
+            answerRow.isHidden = true
+            if placed { layout() }
+            return
+        }
         guard answering else { return }
         answering = false
         answerRow.isHidden = true
-        if !offering && !linking { panel.ignoresMouseEvents = true }
+        if !holding && !linking { panel.ignoresMouseEvents = true }
         panel.resignKey()
         if placed { layout() }
     }
 
-    func applySharing() { panel.sharingType = Settings.shared.showInRecordings ? .readOnly : .none }
+    func applySharing() {
+        panel.sharingType = Settings.shared.showInRecordings ? .readOnly : .none
+        closePanel.sharingType = panel.sharingType
+    }
 
     // MARK: Showing
 
-    /// Shows text at once (status, your words while listening) or, for a
+    /// Shows text at once (a status) or, for a
     /// typed answer, lights it word by word at reading pace. Words already
     /// shown that still match are kept, so streamed text only adds.
     func show(_ text: String, style: Style, at anchor: NSPoint) {
         practice = false
         status = nil
-        set(Self.split(text), style: style, voiced: false, keys: [], anchor: anchor)
+        wordColours = [:]
+        set(Self.split(text), style: style, keys: [], anchor: anchor)
         if style == .answer { startReading() } else { light(upTo: items.count - 1) }
-    }
-
-    /// Lays out a sentence about to be spoken, unlit; `spoke` lights each
-    /// word as the voice reaches it. `named` are the words that name the
-    /// thing it's showing.
-    func say(_ sentence: String, named: [String], at anchor: NSPoint, near: NSPoint? = nil, colour: NSColor? = nil, practice: Bool = false, stay: Bool = false) {
-        settle(near, stay: stay)
-        self.practice = practice
-        status = nil
-        namedColour = colour
-        set(Self.split(sentence), style: .answer, voiced: true, keys: named.map(Self.key).filter { $0.count > 2 }, anchor: anchor, fresh: true)
-        lastLit = Date()
-        // If the voice stops reporting words, keep up at a speaking pace.
-        revealTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
-            guard let self, Date().timeIntervalSince(self.lastLit) > 1.1, let next = self.items.firstIndex(where: { !$0.lit }) else { return }
-            self.light(upTo: next)
-        }
     }
 
     /// A typed answer's sentence: lit word by word at `wordsPerSecond`, the
     /// pace the reply is arriving at, so it reads as live rather than replayed.
-    func read(_ sentence: String, named: [String], at anchor: NSPoint, near: NSPoint? = nil, wordsPerSecond: Double, colour: NSColor? = nil,
+    func read(_ sentence: String, named: [String], at anchor: NSPoint, near: NSPoint? = nil, wordsPerSecond: Double, colours: [Int: NSColor] = [:],
               practice: Bool = false, stay: Bool = false, pauses: Set<Int> = []) {
         settle(near, stay: stay)
         self.practice = practice
         status = nil
-        namedColour = colour
-        set(Self.split(sentence), style: .answer, voiced: false, keys: named.map(Self.key).filter { $0.count > 2 }, anchor: anchor, fresh: true)
+        wordColours = colours
+        set(Self.split(sentence), style: .answer, keys: named.map(Self.key).filter { $0.count > 2 }, anchor: anchor, fresh: true)
         light(upTo: -1)
         // The words already exist: show the sentence whole, in one quick sweep. Only a
         // tour reveals word by word, so each word lights as the light reaches its thing.
@@ -324,8 +519,22 @@ final class Caption {
     /// `stay`: keep the pane where it is (a practice question has no mark to sit beside).
     private func settle(_ near: NSPoint?, stay: Bool = false) {
         if stay, hold != nil { return }
+        // One place per answer: the pane already up stays where it is while the next thing
+        // shown is within easy reach of the eye. (It still steps aside if a mark lands under it.)
+        if Self.calm, placed, style == .answer, hold != nil, pinned == nil, !isDocked,
+           Self.staysPut(pane: NSRect(origin: origin, size: size), next: near ?? bloom?()?.point) { return }
         hold = near.map { NSPoint(x: $0.x + 20, y: $0.y - 20) } ?? bloom?()?.point ?? hold
     }
+
+    /// Whether a pane already up stays where it is for the next sentence, which is about
+    /// `next` (nil: nothing on screen). It moves only when that is far from the words.
+    static func staysPut(pane: NSRect, next: NSPoint?) -> Bool {
+        guard let next else { return true }
+        let dx = max(pane.minX - next.x, 0, next.x - pane.maxX), dy = max(pane.minY - next.y, 0, next.y - pane.maxY)
+        return hypot(dx, dy) <= reach
+    }
+    /// How far from the words a thing can be shown before they move over to it.
+    static let reach: CGFloat = 520
 
     /// A longer answer moves into the notch: the pane glides up to the top of
     /// its screen and becomes a black panel growing down from the notch, with
@@ -345,7 +554,7 @@ final class Caption {
     /// (a toolbar button in a full-screen app, say). Returns whether it docked.
     @discardableResult
     func dockIfClear() -> Bool {
-        guard dockScreen == nil, placed, let s = dockTarget else { return false }
+        guard dockScreen == nil, placed, pinned == nil, let s = dockTarget else { return false }
         let area = dockArea(on: s)
         if keepClear?().contains(where: { $0.intersects(area) }) == true {
             trace("Not moving into the notch: it would cover what's being shown.")
@@ -476,23 +685,6 @@ final class Caption {
         hide()
     }
 
-    /// The voice reached `word`: light up to it (looking a few words ahead,
-    /// since spoken and written forms differ: "3²", "e.g.").
-    func spoke(_ word: String) {
-        guard voiced, let next = items.firstIndex(where: { !$0.lit }) else { return }
-        let w = Self.key(word)
-        guard !w.isEmpty else { return }
-        let ahead = items[next..<min(items.count, next + 5)]
-        let hit = ahead.firstIndex { !$0.key.isEmpty && ($0.key == w || $0.key.hasPrefix(w) || w.hasPrefix($0.key)) } ?? next
-        light(upTo: hit)
-    }
-
-    /// The sentence has been said: anything left unlit lights now.
-    func voiceDone() {
-        guard voiced else { return }
-        light(upTo: items.count - 1)
-    }
-
     /// The answer is over. From here, moving the mouse well away dismisses it,
     /// even while Navi stays parked by a mark.
     /// Called as each word lights (by index in the sentence): tours move the light with the words.
@@ -504,6 +696,8 @@ final class Caption {
     func awaitNext() -> Bool {
         // Closing into the notch: say "Looking…" afresh rather than dim what's going.
         guard placed, !collapsing, style == .answer, !items.isEmpty else { return false }
+        finished = false
+        syncClose()
         endAnswer()
         stopWatching()
         dockTimer?.invalidate()
@@ -519,9 +713,23 @@ final class Caption {
     }
     private var dimmed = false
 
+    /// A lesson step is over: its instruction gives way to the step ticked ("✓ UK cities"),
+    /// which the next step's words keep faded above them; or, when Navi only looks again,
+    /// it stays up until they come but isn't kept. Earlier lines go either way.
+    func stepOver(done label: String?) {
+        history = []
+        guard placed, style == .answer, !items.isEmpty else { return }
+        guard let label else { carryWords = false; return }
+        set(Self.split("✓ " + (label == "the target" ? "Done" : label)), style: .answer, keys: [], anchor: anchor, fresh: false)
+        light(upTo: items.count - 1, stagger: 0)
+        layout()
+    }
+
     /// `holdUntilStep`: a lesson step's instruction, kept until the step is taken.
     func answerDone(holdUntilStep: Bool = false) {
         doneTime = Date()
+        finished = !holdUntilStep
+        syncClose()
         if holdUntilStep { return }
         if isDocked {
             dockTimer?.invalidate()
@@ -580,6 +788,12 @@ final class Caption {
     }
 
     func hide() {
+        finished = false
+        syncClose()
+        widthFloor = 0
+        waiting = false
+        waitAway = false
+        answerRow.choices = []
         endAnswer()
         endOffer()
         endLink()
@@ -635,7 +849,9 @@ final class Caption {
     private static func split(_ text: String) -> [String] { text.split(separator: " ", omittingEmptySubsequences: true).map(String.init) }
     private static func key(_ w: String) -> String { String(w.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }) }
 
-    private func set(_ texts: [String], style: Style, voiced: Bool, keys: [String], anchor: NSPoint, fresh: Bool = false) {
+    private func set(_ texts: [String], style: Style, keys: [String], anchor: NSPoint, fresh: Bool = false) {
+        finished = false
+        syncClose()
         if dimmed {
             dimmed = false
             words.opacity = 1
@@ -657,31 +873,30 @@ final class Caption {
             CATransaction.commit()
         }
         self.anchor = anchor
-        if style == .answer && fresh && self.style == .answer && !items.isEmpty {
+        if style == .answer && fresh && self.style == .answer && !items.isEmpty && carryWords {
             history.append(items.map(\.text).joined(separator: " "))
         } else if style != .answer {
             history = []
             hold = nil
         }
-        let keep = fresh || style != self.style || voiced != self.voiced ? 0 : zip(items, texts).prefix { $0.text == $1 }.count
+        if fresh { carryWords = true }
+        let keep = fresh || style != self.style ? 0 : zip(items, texts).prefix { $0.text == $1 }.count
         for w in items[keep...] { w.layer.removeFromSuperlayer() }
         items.removeLast(items.count - keep)
         self.style = style
-        self.voiced = voiced
-        for t in texts[keep...] {
+        for (i, t) in texts.enumerated().dropFirst(keep) {
             let l = CATextLayer()
             let k = Self.key(t)
-            let named = keys.contains { k == $0 || (k.count > 3 && $0.hasPrefix(k)) }
+            let colour = wordColours[i]
+            let named = colour != nil || keys.contains { k == $0 || (k.count > 3 && $0.hasPrefix(k)) }
             l.string = t
             l.font = named ? Self.bold : Self.font
             l.fontSize = Self.font.pointSize
             l.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-            // A sentence about to be spoken waits as a faint ghost, so the pane is never empty.
-            l.opacity = voiced ? Self.ghost : 0
-            items.append(Word(text: t, key: k, layer: l, lit: false, named: named, colour: named ? namedColour : nil))
+            l.opacity = 0
+            items.append(Word(text: t, key: k, layer: l, lit: false, named: named, colour: colour))
             words.addSublayer(l)
         }
-        if style == .listening && items.isEmpty { return set(["Listening…"], style: .listening, voiced: false, keys: [], anchor: anchor) }
         layout()
         updateShimmer()
         appear()
@@ -723,7 +938,10 @@ final class Caption {
             x += wd + space
         }
         let height = CGFloat(line + 1) * Self.lineHeight
-        let earlier = isDocked ? history.suffix(3).joined(separator: "\n") : (history.last ?? "")
+        // Floating, the sentence before shows as one faint line (cut short if it's long), so the
+        // pane's height follows only the words being read; in the notch the last three show whole.
+        let earlier = isDocked ? history.suffix(3).joined(separator: "\n")
+            : Self.calm ? Self.oneLine(history.last ?? "", width: max(width, widthFloor), font: Self.priorFont) : (history.last ?? "")
         let para = NSMutableParagraphStyle()
         para.paragraphSpacing = 4
         let priorText = NSMutableAttributedString(string: earlier, attributes: [.font: Self.priorFont, .paragraphStyle: para,
@@ -738,6 +956,15 @@ final class Caption {
         let priorSize = !hasPrior ? .zero : priorText.boundingRect(with: CGSize(width: width, height: 2000), options: [.usesLineFragmentOrigin]).size
         priorHeight = !hasPrior ? 0 : ceil(priorSize.height) + 6
         if isDocked { widest = width } else { widest = max(widest, min(width, ceil(priorSize.width))) }
+        if Self.calm, !isDocked, style == .answer {
+            // A sentence that wraps takes the full measure (its longest line is anyone's guess),
+            // and the pane never narrows between one sentence and the next.
+            if line > 0 { widest = width }
+            widest = max(widest, widthFloor)
+            widthFloor = widest
+        } else if style != .answer {
+            widthFloor = 0
+        }
         if isDocked && earlier != shownPrior && !shownPrior.isEmpty && !Buddy.reduceMotion {
             // Earlier lines settle in with a soft crossfade as a new sentence takes the bright line.
             let t = CATransition()
@@ -758,13 +985,28 @@ final class Caption {
         }
         CATransaction.commit()
         if answering { widest = max(widest, AnswerRow.minWidth) }
+        if waiting && resting { widest = max(widest, answerRow.chipsWidth) }
         if offering { widest = max(widest, OfferRow.minWidth) }
         if linking { widest = max(widest, linkButton.intrinsicContentSize.width) }
         targetSize = CGSize(width: max(widest, 24) + textX + padX,
-                            height: topInset + priorHeight + height + bottomPad + (answering ? AnswerRow.height : 0)
+                            height: topInset + priorHeight + height + bottomPad + rowHeight
                                 + (offering ? OfferRow.height : 0) + (linking ? Self.linkHeight : 0))
         if !placed { size = targetSize }
         startTick()
+        syncClose()   // a line or chips opening under the words takes the × away at once
+    }
+
+    /// `text` cut at a word to fit one line of `width`, with an ellipsis if anything was cut.
+    static func oneLine(_ text: String, width: CGFloat, font: NSFont) -> String {
+        func fits(_ t: String) -> Bool { ceil((t as NSString).size(withAttributes: [.font: font]).width) <= width }
+        if fits(text) { return text }
+        var words = text.split(separator: " ")
+        while words.count > 1 {
+            words.removeLast()
+            let t = words.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: ",;:")) + "…"
+            if fits(t) { return t }
+        }
+        return text
     }
 
     /// Room at the top: the usual padding, or below the notch when docked.
@@ -785,7 +1027,6 @@ final class Caption {
 
     private func colour(for w: Word) -> NSColor {
         switch style {
-        case .listening: return NSColor.white.withAlphaComponent(0.72)
         case .status: return NSColor.white.withAlphaComponent(0.82)
         case .answer: return w.named ? (w.colour ?? tint).blended(withFraction: 0.35, of: Look.warmWhite) ?? tint : Look.warmWhite
         }
@@ -821,7 +1062,7 @@ final class Caption {
             CATransaction.setDisableActions(true)
             l.opacity = 1
             let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = voiced ? Self.ghost : 0
+            fade.fromValue = 0
             fade.toValue = 1
             fade.duration = calm ? 0.1 : 0.22
             fade.beginTime = begin
@@ -844,7 +1085,6 @@ final class Caption {
             cool.fillMode = .backwards
             l.add(cool, forKey: "cool")
         }
-        lastLit = Date()
         if isDocked && n > 0 && !calm {
             let pulse = CABasicAnimation(keyPath: "transform.scale")
             pulse.fromValue = 1.55
@@ -876,6 +1116,7 @@ final class Caption {
         placed = true
         shownGen += 1
         size = targetSize
+        sizeVelocity = .zero
         origin = target(for: hold ?? bloomPoint)
         // Arrive from the light: start a few points towards it and settle.
         let b = bloomPoint
@@ -886,10 +1127,10 @@ final class Caption {
         velocity = .zero
         frame()
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = Look.Motion.base
-            c.timingFunction = Look.Motion.settle
-            root.animator().alphaValue = 1
+        let gen = shownGen
+        Fade.view(root, over: Look.Motion.base, timing: Look.Motion.settle, name: "The answer pane") { [weak self] in
+            guard let self else { return false }
+            return self.placed && self.shownGen == gen && self.dockScreen == nil
         }
         startTick()
         watchTheWay()
@@ -903,6 +1144,7 @@ final class Caption {
     /// this keeps what's underneath visible.
     private var wayTimer: Timer?
     private var fadedTo: CGFloat = 1
+    private var followingMenus = false
     /// The words first appear right beside where the question was asked: the pointer
     /// only makes them fade once it has been away from them and comes back.
     private var pointerWasAway = false
@@ -924,28 +1166,48 @@ final class Caption {
     private func checkTheWay() {
         // The answer line takes clicks (Hint, Show me): it never fades from under the pointer.
         guard placed, !holding, !linking, !collapsing else { return fade(to: 1) }
-        if Self.menuOpen() { return fade(to: 0.06) }
         let card = NSRect(origin: origin, size: isDocked ? dockedSize : size)
-        let near = card.insetBy(dx: -36, dy: -36).contains(NSEvent.mouseLocation)
+        let menus = Self.openMenus()
+        if !menus.isEmpty {
+            // Walking them through a menu, or beside a step's ring while its drop-down is open
+            // (a Qt list is a pop-up menu to the window server), the words stay: see-through
+            // only where the menu lies under them. Elsewhere an open menu is theirs to read.
+            guard followingMenus || pinned != nil else { return fade(to: 0.06) }
+            return fade(to: menus.contains { $0.intersects(card) } ? 0.18 : 1)
+        }
+        // Beside a step's ring the words hold still, and only thin out with the pointer right
+        // on them: they stay readable. Elsewhere they make way as the pointer comes near.
+        let near = card.insetBy(dx: pinned == nil ? -36 : -4, dy: pinned == nil ? -36 : -4).contains(NSEvent.mouseLocation)
         if !near { pointerWasAway = true }
-        fade(to: near && pointerWasAway ? 0.18 : 1)
+        fade(to: near && pointerWasAway ? (pinned == nil ? 0.18 : 0.55) : 1)
     }
 
     private func fade(to alpha: CGFloat) {
-        guard abs(fadedTo - alpha) > 0.01 else { return }
+        guard abs(fadedTo - alpha) > 0.01, !Self.unseen else { return }
         fadedTo = alpha
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = Buddy.reduceMotion ? 0 : (alpha < 1 ? 0.14 : Look.Motion.base)
-            panel.animator().alphaValue = alpha
-        }
+        closeButton.backed = alpha < 0.99   // the pane thins out under the pointer; the × stays readable
+        // Back to full is checked: a pane left thinned out under a pointer that has gone is as good as gone.
+        Fade.window(panel, to: alpha, over: Buddy.reduceMotion ? 0 : (alpha < 1 ? 0.14 : Look.Motion.base), name: "The answer pane")
     }
 
     /// Whether another app has a menu open (a menu bar, context or pop-up menu).
-    static func menuOpen() -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    static func menuOpen() -> Bool { !openMenus().isEmpty }
+
+    /// Other apps' open menus, in AppKit points.
+    static func openMenus() -> [NSRect] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow)), me = getpid()
-        return list.contains { ($0[kCGWindowLayer as String] as? Int) == menuLevel && ($0[kCGWindowOwnerPID as String] as? pid_t) != me }
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        return list.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == menuLevel, (w[kCGWindowOwnerPID as String] as? pid_t) != me,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            let (x, y, wd, h) = (b["X"] ?? 0, b["Y"] ?? 0, b["Width"] ?? 0, b["Height"] ?? 0)
+            return NSRect(x: x, y: top - y - h, width: wd, height: h)
+        }
     }
+
+    /// While Navi walks them through a menu (`MenuWalk`), an open menu doesn't fade the words away.
+    func followMenus(_ on: Bool) { followingMenus = on }
 
     private var bloomPoint: NSPoint { bloom?()?.point ?? NSPoint(x: anchor.x + 22, y: anchor.y - 26) }
 
@@ -959,16 +1221,20 @@ final class Caption {
             // Hanging from the top centre, under the notch where there is one.
             return NSPoint(x: d.frame.midX - targetSize.width / 2, y: d.frame.maxY - targetSize.height - (hasNotch ? 0 : Self.floatGap))
         }
+        if let pinned { return beside(pinned) }
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(b, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first
         else { return origin }   // no display for a moment (one being unplugged): stay put
         let f = screen.visibleFrame.insetBy(dx: 8, dy: 8)
         let w = targetSize.width, h = targetSize.height
         let marks = keepClear?() ?? []
+        let calm = Self.calm
         func place(_ i: Int) -> NSPoint {
-            let side = i % 4, out = CGFloat(i / 4) * 45   // how far beyond the usual gap
+            // How far beyond the usual gap: straight out along the diagonal as it was, or
+            // (calm) sideways and up or down on their own, to reach empty space past a block of text.
+            let side = i % 4, out = calm ? Self.steps[i / 4] : CGSize(width: CGFloat(i / 4) * 45, height: CGFloat(i / 4) * 45)
             let right = side == 0 || side == 1, below = side == 0 || side == 2
-            let x = right ? b.x + Self.gap + out : b.x - Self.gap - w - out
-            let y = below ? b.y - 10 - h - out : b.y + 14 + out
+            let x = right ? b.x + Self.gap + out.width : b.x - Self.gap - w - out.width
+            let y = below ? b.y - 10 - h - out.height : b.y + 14 + out.height
             return NSPoint(x: min(max(x, f.minX), f.maxX - w), y: min(max(y, f.minY), f.maxY - h))
         }
         func cost(_ i: Int) -> CGFloat {
@@ -977,11 +1243,64 @@ final class Caption {
             let covered = marks.reduce(0) { $0 + { $0.isNull ? 0 : $0.width * $0.height }(r.intersection($1.insetBy(dx: -10, dy: -10))) }
             // Clamping onto the screen can drag it over Navi itself; that's as bad as a mark.
             let overNavi: CGFloat = r.insetBy(dx: -6, dy: -6).contains(b) ? w * h : 0
-            return covered + overNavi + CGFloat(i % 4) * 30 + CGFloat(i / 4) * 260
+            guard calm else { return covered + overNavi + CGFloat(i % 4) * 30 + CGFloat(i / 4) * 260 }
+            // Text and controls under the words cost as much as a mark does; a little room round
+            // the pane counts too, so it doesn't sit hard against a line of code.
+            // Text close by counts a little as well: hard under a block of code is where the next
+            // line of it will be typed.
+            let halo = r.insetBy(dx: -Self.berth, dy: -Self.berth)
+            let over = (ink?(r.insetBy(dx: -6, dy: -6)) ?? 0) * (w + 12) * (h + 12) + (ink?(halo) ?? 0) * halo.width * halo.height * 0.3
+            let s = Self.steps[i / 4]
+            return covered + overNavi + over + CGFloat(i % 4) * 30 + hypot(s.width, s.height) * Self.farCost
         }
-        let best = (0..<36).min { cost($0) < cost($1) }!
+        let n = calm ? Self.steps.count * 4 : 36
+        if corner >= n { corner = 0 }
+        let best = (0..<n).min { cost($0) < cost($1) }!
         if best != corner && cost(best) + 400 < cost(corner) { corner = best }
         return place(corner)
+    }
+
+    /// How far out the pane may step from beside Navi, nearest first.
+    static let steps: [CGSize] = {
+        var all: [CGSize] = []
+        for x in [0, 60, 120, 200, 300, 420, 560] as [CGFloat] { for y in [0, 45, 90, 150, 230] as [CGFloat] { all.append(CGSize(width: x, height: y)) } }
+        return all.sorted { hypot($0.width, $0.height) < hypot($1.width, $1.height) }
+    }()
+    /// What a point of distance from Navi costs, in square points of covered text.
+    static let farCost: CGFloat = 8
+    /// The room the pane likes to keep between itself and text.
+    static let berth: CGFloat = 44
+
+    /// A lesson step's words sit beside its ring, as a tour's callout does: below it, or
+    /// above, right or left, whichever has room and covers no mark, slid along that edge to
+    /// stay on screen. The side is chosen once per ring, so the words hold still while
+    /// they're read and while they reach for the step; only a new ring moves them.
+    func pin(to ring: CGRect?) {
+        guard ring != pinned else { return }
+        pinned = ring
+        pinSide = nil
+        if ring != nil, isDocked { undock() }
+        if placed { startTick() }
+    }
+
+    private func beside(_ r: NSRect) -> NSPoint {
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(r) }) ?? NSScreen.main ?? NSScreen.screens.first
+        else { return origin }
+        let f = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        // The ring's label and Navi's light sit beside it: the words keep clear of those too.
+        let marks = (keepClear?() ?? []) + [NSRect(x: bloomPoint.x - 20, y: bloomPoint.y - 20, width: 40, height: 40)]
+        var side = Callout.side(ring: r, size: targetSize, in: f, marks: marks, kept: pinSide)
+        // Chosen afresh for this ring: if that side lies over text and another is clear of it
+        // (and of the marks), the words go there instead.
+        if Self.calm, pinSide == nil, let ink {
+            func spot(_ i: Int) -> NSRect { NSRect(origin: Callout.spot(i, ring: r, size: targetSize, in: f).origin, size: targetSize) }
+            func over(_ i: Int) -> CGFloat { ink(spot(i).insetBy(dx: -6, dy: -6)) }
+            let free = [0, 1, 2, 3].filter { i in !marks.contains { $0.intersects(spot(i)) } && !spot(i).intersects(r) }
+            if let clearest = free.min(by: { over($0) < over($1) }), over(side) > 0.1, over(clearest) + 0.08 < over(side) { side = clearest }
+        }
+        if side != pinSide { trace("Words beside the step's ring: \(Callout.sides[side])") }
+        pinSide = side
+        return Callout.spot(side, ring: r, size: targetSize, in: f).origin
     }
 
     private func startTick() {
@@ -1025,16 +1344,30 @@ final class Caption {
             if still > 30 { stopTick() }
             return
         }
-        size.width += (targetSize.width - size.width) * 0.25
-        size.height += (targetSize.height - size.height) * 0.25
-        if abs(targetSize.width - size.width) < 0.5 && abs(targetSize.height - size.height) < 0.5 { size = targetSize }
+        // Softer than Navi's own spring (0.25 s), so the words trail the light.
+        let response: CGFloat = 0.42, damping: CGFloat = Self.calm ? 1 : 0.85
+        let k = (2 * .pi / response) * (2 * .pi / response), c = 4 * .pi * damping / response
+        if Self.calm, !Buddy.reduceMotion {
+            // The size rides the same spring as the place. The place depends on the size (the
+            // pane hangs from the corner nearest Navi), so on one spring that corner holds
+            // still while the far edges grow; eased apart, it wobbled with every new sentence.
+            sizeVelocity.dx += (k * (targetSize.width - size.width) - c * sizeVelocity.dx) * dt
+            sizeVelocity.dy += (k * (targetSize.height - size.height) - c * sizeVelocity.dy) * dt
+            size.width += sizeVelocity.dx * dt
+            size.height += sizeVelocity.dy * dt
+            if abs(targetSize.width - size.width) < 0.3 && abs(targetSize.height - size.height) < 0.3 && hypot(sizeVelocity.dx, sizeVelocity.dy) < 1 {
+                size = targetSize; sizeVelocity = .zero
+            }
+        } else {
+            size.width += (targetSize.width - size.width) * 0.25
+            size.height += (targetSize.height - size.height) * 0.25
+            if abs(targetSize.width - size.width) < 0.5 && abs(targetSize.height - size.height) < 0.5 { size = targetSize }
+        }
         let goal = target(for: hold ?? b)
         if Buddy.reduceMotion {
             origin = goal
+            size = targetSize
         } else {
-            // Softer than Navi's own spring (0.25 s), so the words trail the light.
-            let response: CGFloat = 0.42, damping: CGFloat = 0.85
-            let k = (2 * .pi / response) * (2 * .pi / response), c = 4 * .pi * damping / response
             velocity.dx += (k * (goal.x - origin.x) - c * velocity.dx) * dt
             velocity.dy += (k * (goal.y - origin.y) - c * velocity.dy) * dt
             origin.x += velocity.dx * dt
@@ -1085,17 +1418,17 @@ final class Caption {
         let top = local.height - topInset + 1
         prior.frame = CGRect(x: textX, y: top - priorHeight, width: local.width - textX - padX, height: priorHeight)
         words.frame.origin = CGPoint(x: textX, y: top - priorHeight - words.frame.height)
-        if answering {
+        if answering || resting {
             answerRow.frame = NSRect(x: local.minX + textX, y: local.minY + bottomPad - 2,
-                                     width: local.width - textX - padX, height: AnswerRow.height)
+                                     width: local.width - textX - padX, height: rowHeight)
         }
         if offering {
-            offerRow.frame = NSRect(x: local.minX + textX, y: local.minY + bottomPad - 2 + (answering ? AnswerRow.height : 0),
+            offerRow.frame = NSRect(x: local.minX + textX, y: local.minY + bottomPad - 2 + rowHeight,
                                     width: local.width - textX - padX, height: OfferRow.height)
         }
         if linking {
             let w = linkButton.intrinsicContentSize.width
-            linkButton.frame = NSRect(x: local.minX + textX - 2, y: local.minY + bottomPad - 4 + (answering ? AnswerRow.height : 0)
+            linkButton.frame = NSRect(x: local.minX + textX - 2, y: local.minY + bottomPad - 4 + rowHeight
                                         + (offering ? OfferRow.height : 0), width: w, height: Self.linkHeight)
         }
         let os = owl.intrinsicContentSize
@@ -1150,6 +1483,7 @@ final class Caption {
             ropeEnergy = 0
         }
         CATransaction.commit()
+        syncClose()
     }
 
     /// One step of the rope: Verlet points with a little gravity and damping,
@@ -1237,6 +1571,67 @@ extension Caption {
     }
 }
 #endif
+
+/// The × on a finished answer, as on the type bar: quiet until the pointer is on it.
+final class CloseButton: NSView {
+    var onClick: (() -> Void)?
+    /// The pane behind has thinned out (the pointer is near): the × gets a disc of its own.
+    var backed = false { didSet { if backed != oldValue { refresh() } } }
+    private(set) var hovering = false { didSet { if hovering != oldValue { refresh() } } }
+    private var pressed = false
+    private let disc = CALayer()
+    private let cross = CAShapeLayer()
+
+    init() {
+        super.init(frame: NSRect(origin: .zero, size: Caption.closeSize))
+        wantsLayer = true
+        disc.frame = bounds.insetBy(dx: 2, dy: 2)
+        disc.cornerRadius = disc.bounds.width / 2
+        disc.borderWidth = 1
+        layer?.addSublayer(disc)
+        let arm: CGFloat = 3.6, c = CGPoint(x: bounds.midX, y: bounds.midY)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: c.x - arm, y: c.y - arm)); path.addLine(to: CGPoint(x: c.x + arm, y: c.y + arm))
+        path.move(to: CGPoint(x: c.x - arm, y: c.y + arm)); path.addLine(to: CGPoint(x: c.x + arm, y: c.y - arm))
+        cross.path = path
+        cross.lineWidth = 1.6
+        cross.lineCap = .round
+        cross.fillColor = nil
+        cross.frame = bounds
+        layer?.addSublayer(cross)
+        toolTip = "Close this answer"
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Close this answer")
+        refresh()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func refresh() {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(Buddy.reduceMotion ? 0 : 0.12)
+        disc.backgroundColor = (backed ? Look.Pane.fill : hovering ? NSColor.white.withAlphaComponent(0.12) : .clear).cgColor
+        disc.borderColor = (backed ? Look.warmWhite.withAlphaComponent(hovering ? 0.4 : 0.18) : .clear).cgColor
+        cross.strokeColor = Look.warmWhite.withAlphaComponent(hovering ? 0.95 : backed ? 0.7 : 0.45).cgColor
+        CATransaction.commit()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; pressed = false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { pressed = true }
+    override func mouseUp(with event: NSEvent) {
+        defer { pressed = false }
+        guard pressed, bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onClick?()
+    }
+    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
+}
 
 /// The small link under the caption's words: soft text that lights to lamp colour under the pointer.
 final class LinkButton: NSButton {

@@ -2,9 +2,9 @@ import Foundation
 
 /// Navi's face: a small pixel owl. The light that follows the pointer is Navi's
 /// hand on the screen; the owl is its face in the interface (the type bar, the
-/// topic pill, the pause card, the caption and the menu bar).
+/// topic pill, the caption and the menu bar).
 ///
-/// Moods come mostly from what Navi is doing (listening, thinking, a step
+/// Moods come mostly from what Navi is doing (thinking, writing, a step
 /// taken), with an occasional pinch of tone from Claude ([MOOD:wow]). There's
 /// one owl: every view shows `Owl.shared.mood`. Used on the main thread only.
 ///
@@ -15,16 +15,13 @@ public final class Owl {
 
     public enum Mood: String, CaseIterable {
         // States: what Navi is doing.
-        case idle, thinking, listening, writing, pointing, nodding, resting
+        case idle, thinking, writing, pointing, nodding, resting
         // Reactions: one-shots that return to the state.
         case happy, confused, sorry, celebrate, hello, peek, wow, love, proud, grumpy
     }
 
     /// Claude may set these with [MOOD:…]; anything else is ignored.
     public static let tones: Set<Mood> = [.wow, .love, .proud, .confused]
-    /// While Navi is listening, nothing interrupts it. A reaction can show over
-    /// thinking: a step taken is celebrated while the next one is worked out.
-    public static let busy: Set<Mood> = [.listening]
 
     public private(set) var state: Mood = .resting
     private var reaction: (mood: Mood, until: Date)?
@@ -34,10 +31,10 @@ public final class Owl {
 
     public var mood: Mood { Self.resolve(state: state, reaction: reaction, now: Date()) }
 
-    /// The rule, separate so it can be tested: a reaction shows until it ends,
-    /// unless Navi is listening.
+    /// The rule, separate so it can be tested: a reaction shows over any state until
+    /// it ends (a step taken is celebrated while the next one is worked out).
     public nonisolated static func resolve(state: Mood, reaction: (mood: Mood, until: Date)?, now: Date) -> Mood {
-        if let r = reaction, now < r.until, !busy.contains(state) { return r.mood }
+        if let r = reaction, now < r.until { return r.mood }
         return state
     }
 
@@ -76,7 +73,7 @@ public final class Owl {
     /// Where the current animation starts: a reaction plays from its own beginning
     /// (a pop-up always rises from the bottom), everything else from the shared clock.
     public var animationStart: Date {
-        if let r = reaction, Date() < r.until, !Self.busy.contains(state) { return reactionStarted }
+        if let r = reaction, Date() < r.until { return reactionStarted }
         return clock
     }
 
@@ -189,9 +186,6 @@ public final class Owl {
         case .thinking:
             brows("one"); eyes("up")
             f.extras = (0..<((ms / 400) % 4)).map { at(-3, 9 + $0 * 2, "q") }
-        case .listening:
-            eyes(blink ? "closed" : "right"); f.dx = 1
-            f.extras = (0...((ms / 500) % 3)).map { at(4 - $0, 13 + $0, "z") }
         case .writing:
             eyes("down")
             let n = (ms / 150) % 6

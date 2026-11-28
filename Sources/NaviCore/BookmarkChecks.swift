@@ -51,11 +51,10 @@ public enum BookmarkChecks {
         // On the fake shell
         func engine(_ replies: [String]) -> (Tutor.Engine, FakeShell) {
             let fake = FakeShell(screens: 1)
-            let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui, screens: fake.screens, voice: nil)
+            let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui, screens: fake.screens)
             e.wait = { _ in }
             e.host = fake.host
-            e.watch = fake.watch
-            e.pauseCard = fake.pause
+            e.lessonWatch = fake.watch
             e.topicPill = fake.pill
             e.frontApp = { fake.ui.app }
             e.actions = fake.errands

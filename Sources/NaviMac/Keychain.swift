@@ -39,8 +39,10 @@ enum Keychain {
     }
 
     /// Scripted runs (gallery, self-test, demos) never touch the Keychain: they run
-    /// as a different binary, so every read would ask for the user's password.
-    private static let off = CommandLine.arguments.contains {
+    /// as a different binary, so every read would ask for the user's password. The learner
+    /// (`--demo-learner`) is the exception: it only exists in the signed test app, the same
+    /// Navi the Keychain knows, and its lessons need Navi's own sign-in.
+    private static let off = !CommandLine.arguments.contains("--demo-learner") && CommandLine.arguments.contains {
         $0.hasPrefix("--demo-") || ["--gallery", "--stress", "--fake-reply", "--selftest"].contains($0)
     }
 

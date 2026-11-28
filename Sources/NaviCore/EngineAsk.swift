@@ -12,6 +12,9 @@ extension Tutor.Engine {
         public var question: String
         /// Typed from a paused lesson's card: it carries the lesson on.
         public var fromCard: Bool
+        /// Typed on the reply line under Navi's words: it carries the lesson on too, and Claude
+        /// is told what it was replying to.
+        public var inLine = false
         /// Where the pointer was: status lines start near it.
         public var anchor: CGPoint
         /// The screens: grabbed when typing began (quicker), or now.
@@ -21,12 +24,12 @@ extension Tutor.Engine {
         /// The user's own marks (a pointer gesture, Mark mode), drawn into the screenshots and described.
         public var marks: (([any Shell.Screenshot]) async -> Marked)?
 
-        public init(question: String, fromCard: Bool, anchor: CGPoint,
+        public init(question: String, fromCard: Bool, inLine: Bool = false, anchor: CGPoint,
                     screenshots: @escaping () async throws -> [any Shell.Screenshot],
                     context: @escaping () async -> (text: String?, host: String?),
                     marks: (([any Shell.Screenshot]) async -> Marked)? = nil) {
-            (self.question, self.fromCard, self.anchor, self.screenshots, self.context, self.marks) =
-                (question, fromCard, anchor, screenshots, context, marks)
+            (self.question, self.fromCard, self.inLine, self.anchor, self.screenshots, self.context, self.marks) =
+                (question, fromCard, inLine, anchor, screenshots, context, marks)
         }
     }
 
@@ -58,7 +61,6 @@ extension Tutor.Engine {
         // After a correction the light moves and draws a little more carefully for a while.
         light.confidence = Tutor.confidence(after: question, was: light.confidence)
         turn?.cancel()
-        voice?.stop()
         host?.showWorking("Looking…", at: a.anchor)
         Owl.shared.set(.thinking)
         light.set(.thinking)
@@ -69,7 +71,13 @@ extension Tutor.Engine {
         topicPill?.hide()
         if Tutor.wantsFresh(question) { clearTopic() }
         tryFirst = Tutor.tryFirst(after: question, was: tryFirst)
-        if let l = lesson, !Tutor.carriesOnLesson(question, stale: l.isStale, fromCard: a.fromCard) { endLesson(clear: false) }
+        // Typed on the answer line: it answers the practice question, however bare ("20").
+        let answersPractice = practiceOpen && !Tutor.asksForHint(question)
+        if !Tutor.asksForHint(question) { practiceOpen = false }   // an answer, "show me", or anything else closes it
+        // What the reply line was replying to, read before the lesson's step is disarmed.
+        let lineNote = a.inLine && !answersPractice ? Tutor.replyLineNote(cutInAfter: cutIn, step: lesson?.armed?.label) : nil
+        cutIn = nil
+        if let l = lesson, !Tutor.carriesOnLesson(question, stale: l.isStale, fromCard: a.fromCard || a.inLine) { endLesson(clear: false) }
         disarmAll()   // scroll and typing steps too (M35)
         trace("Ask: \(question)", content: true)
 
@@ -79,6 +87,8 @@ extension Tutor.Engine {
                 // No password field is ever read: the core refuses here too, so
                 // no shell can send a screenshot taken while one has focus (decision 16).
                 if self.ui.passwordFieldFocused { throw PasswordFieldFocused() }
+                // The menus are re-read alongside the screenshots, for the shortcuts it may name.
+                let menusRead = Task { @MainActor in await self.readMenus(about: question + " " + (self.lesson?.goal ?? "")) }
                 var shots = try await a.screenshots()
                 var gesture: String?
                 var extras: [String] = []
@@ -101,12 +111,23 @@ extension Tutor.Engine {
                 let carriedTopic = self.topic
                 extras += Tutor.extras(notes: Skills.context(bundleID: app?.bundleID, appName: app?.name, host: ctx.host, version: self.ui.version(of: app)),
                                        recentMoves: self.practiceMoves, tryFirst: self.tryFirst, topic: self.topic)
+                if Tutor.isRemoteDesktop(bundleID: app?.bundleID, name: app?.name) { extras.append(Tutor.remoteDesktopNote(appName: app?.name)) }
+                if answersPractice { extras.append(Tutor.practiceAnswerNote) }
+                if let lineNote { extras.append(lineNote) }
                 // Outside a lesson, Claude sees the lessons kept from before and picks one up if this carries it on.
                 if self.lesson == nil, offerBookmarks, let note = self.bookmarks.promptNote() { extras.append(note) }
                 // The conversation's files go with every question; if this turns into a lesson, they're the lesson's too.
                 let given = self.conversation?.files ?? self.pendingFiles
                 if self.conversation == nil { self.pendingFiles = [] }
                 if !given.isEmpty { extras.append(Tutor.givenFilesNote(given)) }
+                if let menus = await menusRead.value { extras.append(menus) }
+                // The note from the last answer is still up: its parts, so this answer can change it.
+                self.notePlaces = []
+                if let note = self.noteCard, note.isShown, !Tutor.wantsFresh(question) {
+                    let parts = note.state()
+                    self.notePlaces = Tutor.notePlaces(parts)
+                    if !parts.isEmpty { extras.append(Prompt.openNote(title: note.title, parts: parts)) }
+                } else if Tutor.wantsFresh(question) { self.noteCard?.hide() }
                 let openDocument = Tutor.openDocument(in: ctx.text)
 
                 let message: String
@@ -130,7 +151,7 @@ extension Tutor.Engine {
             } catch is CancellationError {
             } catch {
                 guard gen == self.generation() else { return }
-                self.watch?.stopActWatch()   // a later click mustn't start a turn for this one (M36)
+                self.enter(.done(said: false))   // a later click mustn't start a turn for this one (M36)
                 self.host?.fail(error, at: a.anchor)
             }
         }

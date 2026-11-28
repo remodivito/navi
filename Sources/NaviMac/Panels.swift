@@ -49,8 +49,10 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
     var onCancel: (() -> Void)?
     /// × on the topic chip: forget the topic and start fresh.
     var onClearTopic: (() -> Void)?
-    /// The Mark button: draw on the screen to show what you mean.
+    /// The Mark button: draw on the screen to show what you mean (Done, while drawing).
     var onMark: (() -> Void)?
+    /// The bar lost the keys: they clicked away or switched apps.
+    var onLostKeys: (() -> Void)?
     /// The paperclip: choose files for this conversation.
     var onAttach: (() -> Void)?
     /// Files dropped on the bar, for this conversation.
@@ -60,7 +62,13 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
     private let dropHint = NSView()
     /// How many marks are waiting to go with the question.
     private(set) var markCount = 0
-    private let markButton = NSButton()
+    let markButton = NSButton()
+    /// × at the end of the bar: Esc for the mouse, so the bar can be closed from another app.
+    let closeButton = NSButton()
+    private var drawing = false
+    private var markTitle = " Mark"
+    /// Nothing typed and nothing marked: there's nothing here to come back to.
+    var isEmpty: Bool { field.stringValue.trimmingCharacters(in: .whitespaces).isEmpty && markCount == 0 }
 
     private static let size = NSSize(width: 640, height: 60)
     /// Navi's face at the start of the line.
@@ -125,7 +133,14 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
         clip.target = self
         clip.action = #selector(attach)
         clip.toolTip = "Add files to this conversation: lecture slides, a practical, notes, a folder. You can also drop them here."
-        [field, chip, hint, markButton, clip].forEach { inner.addSubview($0) }
+        closeButton.isBordered = false
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
+        closeButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        closeButton.contentTintColor = Look.warmWhite.withAlphaComponent(0.45)
+        closeButton.target = self
+        closeButton.action = #selector(closeBar)
+        closeButton.toolTip = "Close (esc)"
+        [field, chip, hint, markButton, clip, closeButton].forEach { inner.addSubview($0) }
         dropHint.wantsLayer = true
         dropHint.layer?.cornerRadius = 16
         // Lamp amber, as the caption's kicker: it's Navi saying what will happen.
@@ -184,6 +199,33 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
 
     @objc private func mark() { onMark?() }
 
+    /// ×: what Esc does, by mouse.
+    @objc private func closeBar() {
+        orderOut(nil)
+        onCancel?()
+    }
+
+    func windowDidResignKey(_ notification: Notification) { onLostKeys?() }
+
+    /// While they draw, the Mark button is the way to stop drawing and keep the marks.
+    func setDrawing(_ on: Bool) {
+        drawing = on
+        showMarkButton()
+        layOut(topic: currentTopic)
+    }
+
+    private func showMarkButton() {
+        let marked = markCount > 0, lit = marked || drawing
+        markButton.image = NSImage(systemSymbolName: drawing ? "checkmark" : "scribble",
+                                   accessibilityDescription: drawing ? "Done drawing" : "Mark something on screen")
+        markButton.attributedTitle = NSAttributedString(string: drawing ? " Done" : markTitle, attributes: [
+            .font: Look.ui(12.5, .medium), .foregroundColor: lit ? NSColor(calibratedRed: 0.97, green: 0.78, blue: 0.89, alpha: 1) : Look.warmWhite.withAlphaComponent(0.6)])
+        markButton.contentTintColor = lit ? MarkMode.ink : Look.warmWhite.withAlphaComponent(0.6)
+        markButton.layer?.backgroundColor = lit ? MarkMode.ink.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
+        markButton.toolTip = drawing ? "Stop drawing; your marks stay for the question"
+            : "Circle, underline or point at something on screen (double-tap right ⌥)"
+    }
+
     /// How wide a placeholder line is in the bar's font, so a long one isn't cut off.
     private static func placeholderWidth(_ s: String) -> CGFloat {
         ceil((s as NSString).size(withAttributes: [.font: Look.ui(18)]).width)
@@ -192,11 +234,9 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
     /// Shows the marks waiting to go ("2 marks") and the placeholder for them.
     func setMarks(_ marks: [Mark]) {
         markCount = marks.count
-        let title = marks.isEmpty ? " Mark" : marks.count == 1 ? " 1 \(marks[0].verb)" : " \(marks.count) marks"
-        markButton.attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: Look.ui(12.5, .medium), .foregroundColor: marks.isEmpty ? Look.warmWhite.withAlphaComponent(0.6) : NSColor(calibratedRed: 0.97, green: 0.78, blue: 0.89, alpha: 1)])
-        markButton.contentTintColor = marks.isEmpty ? Look.warmWhite.withAlphaComponent(0.6) : MarkMode.ink
-        markButton.layer?.backgroundColor = marks.isEmpty ? NSColor.clear.cgColor : MarkMode.ink.withAlphaComponent(0.16).cgColor
+        markTitle = marks.isEmpty ? " Mark" : marks.count == 1 ? " 1 \(marks[0].verb)" : " \(marks.count) marks"
+        showMarkButton()
+        layOut(topic: currentTopic)
         if !marks.isEmpty, field.stringValue.isEmpty {
             let room = field.frame.width - 8
             field.placeholderAttributedString = NSAttributedString(string: Greeting.pick(marked: true) { Self.placeholderWidth($0) <= room }, attributes: [
@@ -223,7 +263,11 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
         let target = NSPoint(x: screen.frame.midX - frame.width / 2, y: screen.frame.minY + 140)
         let calm = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         setFrameOrigin(NSPoint(x: target.x, y: target.y - (calm ? 0 : 8)))
-        alphaValue = 0
+        // Never see-through. The bar used to start at nothing and fade in, and on 2026-11-24 it
+        // took a whole question while invisible: the fade hadn't run and nothing else made it
+        // visible. It is simply there, and only its small rise is animated, so an animation
+        // that doesn't run costs 8 points of position, not the bar.
+        alphaValue = 1
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeFirstResponder(field)
@@ -231,15 +275,32 @@ final class PromptPanel: KeyablePanel, NSTextFieldDelegate, NSWindowDelegate {
         NSAnimationContext.runAnimationGroup { c in
             c.duration = Look.Motion.quick
             c.timingFunction = Look.Motion.settle
-            animator().alphaValue = 1
             animator().setFrameOrigin(target)
+        }
+        trace("Bar open at \(Int(target.x)),\(Int(target.y)) on a \(Int(screen.frame.width))×\(Int(screen.frame.height)) screen: "
+              + "key \(isKeyWindow), Navi active \(NSApp.isActive).")
+        // A look shortly after, in case it still isn't where and how it should be: put right, and
+        // logged with how late this look ran (a long delay means Navi's timers were being held back).
+        let opened = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.isVisible else { return }
+            let late = Date().timeIntervalSince(opened) - 0.4
+            let seen = self.occlusionState.contains(.visible), there = abs(self.frame.origin.y - target.y) < 1
+            guard self.alphaValue < 0.99 || !seen || !there || late > 1 else { return }
+            trace(String(format: "Bar check: opacity %.2f, on screen %@, in place %@, %.1f s late: put right.",
+                         self.alphaValue, seen ? "yes" : "no", there ? "yes" : "no", late))
+            self.alphaValue = 1
+            self.setFrameOrigin(target)
+            self.orderFrontRegardless()
         }
     }
 
     private func layOut(topic: String?) {
         currentTopic = topic
         let w = Self.size.width, h = Self.size.height
-        var right = w - 22
+        var right = w - 16
+        closeButton.frame = NSRect(x: right - 22, y: (h - 22) / 2, width: 22, height: 22)
+        right -= 22 + 6
         hint.frame = NSRect(x: right - 20, y: (h - 18) / 2, width: 20, height: 18)
         right -= 30
         let mw = max(70, ceil(markButton.attributedTitle.size().width) + 34)
@@ -337,64 +398,4 @@ final class ShortcutRecorder: KeyablePanel {
         resignObserver = nil
         orderOut(nil)
     }
-}
-
-/// The muted-speaker notice: "Your Mac is muted" with an Unmute
-/// button, near the top of the screen, gone after a few seconds. Clicking it
-/// doesn't take focus from the app you're in.
-final class MutedNotice: NSPanel {
-    var onUnmute: (() -> Void)?
-    private var hideWork: DispatchWorkItem?
-
-    init() {
-        let size = NSSize(width: 316, height: 48)
-        super.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
-                   backing: .buffered, defer: false)
-        level = .screenSaver + 1
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        hidesOnDeactivate = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let (outer, bg) = Glass.make(size: size, radius: size.height / 2)
-        contentView = outer
-
-        let icon = NSImageView(image: NSImage(systemSymbolName: "speaker.slash.fill", accessibilityDescription: nil) ?? NSImage())
-        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-        icon.frame = NSRect(x: 20, y: 14, width: 20, height: 20)
-        icon.contentTintColor = .secondaryLabelColor
-        let label = NSTextField(labelWithString: "Your Mac is muted")
-        label.font = Look.ui(13, .medium)
-        label.frame = NSRect(x: 46, y: 15, width: 140, height: 18)
-        let unmute = NSButton(title: "Unmute", target: self, action: #selector(unmuteClicked))
-        Glass.style(unmute)
-        unmute.bezelColor = OverlayView.ink   // the one action here, so it's the coloured one
-        unmute.controlSize = .regular
-        unmute.frame = NSRect(x: 192, y: 9, width: 84, height: 30)
-        let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss") ?? NSImage(),
-                             target: self, action: #selector(dismiss))
-        close.isBordered = false
-        close.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        close.contentTintColor = .tertiaryLabelColor
-        close.frame = NSRect(x: 280, y: 14, width: 20, height: 20)
-        [icon, label, unmute, close].forEach { bg.addSubview($0) }
-        sharingType = Settings.shared.showInRecordings ? .readOnly : .none
-    }
-
-    func show(on screen: NSScreen, for seconds: TimeInterval = 8) {
-        let f = screen.visibleFrame
-        setFrameOrigin(NSPoint(x: f.midX - frame.width / 2, y: f.maxY - frame.height - 10))
-        orderFrontRegardless()
-        hideWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.orderOut(nil) }
-        hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
-    }
-
-    @objc private func unmuteClicked() {
-        orderOut(nil)
-        onUnmute?()
-    }
-
-    @objc private func dismiss() { orderOut(nil) }
 }

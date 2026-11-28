@@ -1,12 +1,14 @@
 #!/bin/zsh
 # Builds Navi.app (release, signed) next to this script, as io.github.remodivito.navi,
 # the identifier macOS ties permissions and the Keychain to.
-# Permissions (Screen Recording, Microphone, Accessibility) attach to the app.
+# Permissions (Screen Recording, Accessibility) attach to the app.
 # Ad-hoc signing changes on every rebuild, so macOS may ask again after one.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-swift build -c release
+# NAVI_LEARNER=1 builds a test app that can play the learner (`--demo-learner`, which clicks
+# what Navi rings); a release never has it.
+if [[ -n "${NAVI_LEARNER:-}" ]]; then swift build -c release -Xswiftc -DNAVI_LEARNER; else swift build -c release; fi
 APP=Navi.app
 rm -rf "$APP" Navi.app
 mkdir -p "$APP/Contents/MacOS"
@@ -30,24 +32,6 @@ cp Resources/Sparkle-LICENSE.txt "$APP/Contents/Resources/"
 cp -R Resources/Shared "$APP/Contents/Resources/"
 # The app icon (made by scripts/make-icon.swift).
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
-# Kokoro voice, only when built in (a .with-kokoro file; Navi is text first for
-# now): the Misaki phonemizer library, SwiftPM resource bundles, the Core ML
-# model bundle, and MLX's prebuilt GPU kernels (from the mlx-metal wheel matching
-# mlx-swift's MLX core, since only Xcode can compile them). NAVI_KOKORO_DIR names
-# the folder they're in.
-KOKORO=${NAVI_KOKORO_DIR:-}
-[[ -f .with-kokoro && -z "$KOKORO" ]] && echo "A .with-kokoro file but no NAVI_KOKORO_DIR: building without the Kokoro voice"
-if [[ -f .with-kokoro && -n "$KOKORO" ]]; then
-  cp .build/release/libMisakiSwift.dylib "$APP/Contents/MacOS/"
-  for b in .build/release/*.bundle; do cp -R "$b" "$APP/Contents/Resources/"; done
-  if [[ -f $KOKORO/bundle/KokoroRuntimeManifest.json ]]; then
-    cp -R $KOKORO/bundle "$APP/Contents/Resources/Kokoro"
-    mkdir -p "$APP/Contents/Resources/mlx-swift_Cmlx.bundle"
-    cp $KOKORO/metal-wheel/mlx/lib/mlx.metallib "$APP/Contents/Resources/mlx-swift_Cmlx.bundle/default.metallib"
-  else
-    echo "No Kokoro bundle in $KOKORO/bundle: the app will use the Mac's voices"
-  fi
-fi
 # Sign with the Developer ID when it's installed (hardened runtime and a secure
 # timestamp, as notarisation requires; see make-release.sh), else with the local
 # self-signed identity so macOS keeps permissions across rebuilds, else ad hoc.
@@ -55,7 +39,6 @@ DEVID=$(security find-identity -p codesigning -v | grep -o '"Developer ID Applic
 LOCAL="ScreenPointer Local Signing"
 if [[ -n "$DEVID" ]]; then
   SIGN=(codesign --force --sign "$DEVID" --options runtime --timestamp)
-  [[ -f "$APP/Contents/MacOS/libMisakiSwift.dylib" ]] && "${SIGN[@]}" "$APP/Contents/MacOS/libMisakiSwift.dylib"
   # Sparkle's parts inside out: its updater helpers, then the framework.
   "${SIGN[@]}" "$SPARKLE/Versions/B/Autoupdate"
   "${SIGN[@]}" "$SPARKLE/Versions/B/Updater.app"
@@ -63,12 +46,10 @@ if [[ -n "$DEVID" ]]; then
   "${SIGN[@]}" --entitlements Resources/Navi.entitlements --identifier io.github.remodivito.navi "$APP"
   echo "Signed with $DEVID"
 elif security find-identity -p codesigning | grep -q "$LOCAL"; then
-  [[ -f "$APP/Contents/MacOS/libMisakiSwift.dylib" ]] && codesign --force --sign "$LOCAL" "$APP/Contents/MacOS/libMisakiSwift.dylib"
   codesign --force --deep --sign "$LOCAL" "$SPARKLE"
   codesign --force --sign "$LOCAL" --identifier io.github.remodivito.navi "$APP"
 else
   echo "No signing identity: ad-hoc signing (permissions reset on every rebuild)"
-  [[ -f "$APP/Contents/MacOS/libMisakiSwift.dylib" ]] && codesign --force --sign - "$APP/Contents/MacOS/libMisakiSwift.dylib"
   codesign --force --deep --sign - "$SPARKLE"
   codesign --force --sign - --identifier io.github.remodivito.navi "$APP"
 fi

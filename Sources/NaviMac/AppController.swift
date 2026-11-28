@@ -1,12 +1,11 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// Ties it together. Hold the shortcut and talk (marking things with the
-/// pointer if you like), then let go: the reply plays as beats, each one a
-/// drawing plus the sentence spoken while it is up, with the companion cursor
+/// Ties it together. Tap the shortcut (or right ⌥) and type a question; hold the
+/// shortcut to mark things with the pointer first. The reply plays as beats, each
+/// one a drawing plus its sentence in the caption, with the companion cursor
 /// flying to it. "How do I…" questions become lessons: one TARGET at a time,
-/// advancing when you click it. Tap the shortcut to type instead; double-tap
-/// it to talk hands-free; hold ⌃⌥D to dictate into the focused field.
+/// advancing when you click it.
 /// Everything here runs on the main thread.
 final class AppController: NSObject, NSApplicationDelegate {
     private let settings = Settings.shared
@@ -15,8 +14,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let panel = PromptPanel()
     private let recorder = ShortcutRecorder()
     private let gesture = GestureTracker()
-    private lazy var transcriber: Transcriber = Voice.make()
-    private let narrator = Narrator()
     private var buddy: Buddy!
     private var onboarding: OnboardingWindow?
     private var setupGuide: SetupGuide?
@@ -30,7 +27,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var backend: ChatBackend { fake ?? (settings.backend == .api ? api : cli) }
 
     private var hotkey: Hotkey?
-    private var dictationKey: Hotkey?
     private var escKey: Hotkey?
 
     // The current press.
@@ -40,13 +36,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// When `shotsTask` was started: a pre-capture is only "the screen now" for a little while.
     private var shotsAt = Date.distantPast
     private var frontApp: NSRunningApplication?
-    private var listenTask: Task<Void, Never>?
-    private var listening = false
     private var pendingGesture: [NSPoint]?
-    /// Bumped by every press, Esc and cancel: a release still flushing the voice is ignored.
-    private var pressGen = 0
-    private var lastTap: Date?
-    private var doubleTapping = false
 
     // The current answer. Bumping `generation` drops callbacks from an older turn.
     private var turn: Task<Void, Never>? { get { engine.turn } set { engine.turn = newValue } }
@@ -58,7 +48,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     // Teaching.
     private var lesson: Walkthrough? { get { engine.lesson } set { engine.lesson = newValue } }
     // A lesson that waits when they step away, and looks again when they're back.
-    private let pauseCard = PauseCard()
+    private let noteCard = NoteCard()
     /// Opening, keeping and downloading for the engine; Esc cancels a download (decision 13).
     private lazy var errands = MacErrands(caption: caption)
 
@@ -183,8 +173,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Draw on the screen to show what you mean; the type bar waits for the question.
     func startMarking() {
         if !panel.isVisible { typeNow() }
+        // No bar (a password field is focused, say): nothing to draw for.
+        guard panel.isVisible else { return }
         topicPill.hide()
         markMode.begin()
+        // Navi holds the keys while they draw: Esc and ⌘Z are Navi's, not the app's underneath,
+        // and the question can be typed with the marks still going on.
+        refocusBar()
     }
 
     /// Navi is working on the next thing. If an answer is showing it stays up,
@@ -222,6 +217,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     func showWorking(_ status: String, at anchor: NSPoint) {
         waitLine.shown(status, at: Date())
         clearTimer?.invalidate()
+        clearDue = false
         Owl.shared.set(.thinking)
         refreshEscape()   // a new turn: any scroll or typing step from before is gone
         if caption.awaitNext() { return }
@@ -233,7 +229,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// The pill shows once the answer has cleared, while nothing else is at the top of the screen.
     private func showTopicPill() {
-        guard let text = topicPillText, !caption.isShowing, !pauseCard.isShown, !panel.isVisible else { return }
+        guard let text = topicPillText, !caption.isShowing, !panel.isVisible else { return }
         topicPill.show(text, on: Capture.screenUnderMouse())
     }
     // The lesson's state lives in the engine (NaviCore).
@@ -241,7 +237,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var stepLabel: String? { engine.stepLabel }
     private var lessonPaused: Bool { engine.lessonPaused }
     private var lookPending: Bool { engine.lookPending }
-    private var typingIntoLesson = false
     /// While an answer's sentences are still appearing, and the latest one.
     private var beatsPlaying: Bool { get { engine.beatsPlaying } set { engine.beatsPlaying = newValue } }
     private var lastSentence: String { get { engine.lastSentence } set { engine.lastSentence = newValue } }
@@ -249,29 +244,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var stepTimer: Timer?
     private var graceUntil: Date? { get { engine.graceUntil } set { engine.graceUntil = newValue } }
     private var actWatch: Any?
-
-    /// Whether the last question was spoken. Typed questions don't get the
-    /// "muted, so answering in text" notice: text is what they expect.
-    private var askedByVoice = false
-    private var mutedNoticeShown = false
-    private var lastAnswer = ""
-    private lazy var mutedNotice: MutedNotice = {
-        let n = MutedNotice()
-        n.onUnmute = { [weak self] in
-            Audio.unmute()
-            // Say the answer that was just silenced.
-            guard let self, !self.lastAnswer.isEmpty else { return }
-            Task { @MainActor in await self.narrator.speak(self.lastAnswer) }
-        }
-        return n
-    }()
-
-    // Hands-free conversation.
-    private var handsFree = false
-    private var autoListen: Task<Void, Never>?
-
-    // Dictation.
-    private var dictating = false
 
     // Screen changes under the drawing.
     private var gestureBegan = Date.distantPast
@@ -308,40 +280,40 @@ final class AppController: NSObject, NSApplicationDelegate {
         buddy = Buddy()
         menuBar = MenuBar(app: self)
         registerHotkey()
-        fn.onPress = { [weak self] in self?.hotkeyDown() }
-        fn.onRelease = { [weak self] in self?.hotkeyUp() }
-        fn.onCancel = { [weak self] in self?.cancelPress() }
-        fn.holdTalks = settings.fnKey
-        if settings.fnKey { fn.start() }
         tapTrigger.mode = TapTrigger.Mode(rawValue: settings.typeTrigger) ?? .rightOption
         tapTrigger.onTrigger = { [weak self] in self?.typeNow() }
         tapTrigger.start()
-        dictationKey = Hotkey(keyCode: kVK_ANSI_D, modifiers: controlKey | optionKey) { [weak self] down in
-            down ? self?.dictateDown() : self?.dictateUp()
-        }
         panel.onSubmit = { [weak self] q in
             guard let self else { return }
             let marks = self.markMode.marks
             self.markMode.finish()
             self.ask(q.isEmpty && !marks.isEmpty ? "Explain what I marked." : q, marks: marks)
         }
-        panel.onMark = { [weak self] in self?.startMarking() }
+        // The Mark button reads Done while they draw: the marks stay, the question is still to come.
+        panel.onMark = { [weak self] in
+            guard let self else { return }
+            if self.markMode.isDrawing { self.markMode.finish() } else { self.startMarking() }
+        }
+        panel.onLostKeys = { [weak self] in self?.barLostKeys() }
         markMode.onChange = { [weak self] marks in self?.panel.setMarks(marks) }
+        markMode.onDrawing = { [weak self] on in self?.panel.setDrawing(on) }
+        // Esc while drawing is Esc on the bar: the marks and the question go (2026-11-18).
+        markMode.onCancel = { [weak self] in self?.escape() }
         markMode.onDone = { [weak self] in
             guard let self, self.panel.isVisible else { return }
             self.refocusBar()
         }
         panel.onCancel = { [weak self] in
             guard let self else { return }
-            // Typing from a paused lesson's card: closing the field keeps the lesson.
-            if self.typingIntoLesson { self.typingIntoLesson = false; return }
             self.escape()
         }
-        pauseCard.onChoose = { [weak self] c in self?.engine.pauseChoice(c) }
-        // A practice answer, typed under the question, goes back as their reply.
+        // A waiting lesson's chips: I did it · Show me again · I'm stuck · Stop.
+        caption.onChoice = { [weak self] c in self?.engine.pauseChoice(c) }
+        // Typed on the line under Navi's words (a practice answer, or a reply after the Navi
+        // key): it goes back as a reply to what was showing, and a lesson carries on.
         caption.onAnswer = { [weak self] text in
             self?.caption.endAnswer()
-            self?.ask(text)
+            self?.ask(text, inLine: true)
         }
         caption.onHelp = { [weak self] help in
             self?.caption.endAnswer()
@@ -350,7 +322,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             case .showMe: self?.ask("Show me the answer and how to get there.")
             }
         }
-        caption.onAnswerCancel = { [weak self] in self?.escape() }
+        // Esc on the line puts it away; everything on screen stays. Stop is the way to stop.
+        caption.onAnswerCancel = { [weak self] in
+            self?.caption.endAnswer()
+            self?.caption.restLine()
+            self?.lineClosed()
+        }
+        caption.onStop = { [weak self] in self?.escape() }
+        caption.onClose = { [weak self] in self?.closeAnswer() }
         topicPill.onClear = { [weak self] in self?.engine.clearTopic() }
         topicPill.onOpen = { [weak self] in self?.typeNow() }
         panel.onClearTopic = { [weak self] in self?.engine.clearTopic() }
@@ -359,22 +338,16 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.attach(urls, to: .current, announce: false, openTyping: false)
             self.panel.showTopic(self.topicPillText)
+            // Files for a question: the bar takes the keys back, so it's typed next (and an
+            // empty bar doesn't close under the files).
+            self.refocusBar()
         }
-        pauseCard.onType = { [weak self] in
-            guard let self else { return }
-            self.typingIntoLesson = true
-            self.panel.show(on: Capture.screenUnderMouse(), markedSomething: false, topic: self.topicPillText, app: self.frontApp?.localizedName)
-        }
-        narrator.onWord = { [weak self] word in
-            self?.buddy.pulse()
-            self?.caption.spoke(word)
-        }
+        overlays.keepClear = { [weak self] in self?.caption.paneFrame.map { [$0] } ?? [] }
         caption.keepClear = { [weak self] in (self?.overlays.occupied() ?? []) + (self?.markMode.marks.map { $0.rect.insetBy(dx: -14, dy: -14) } ?? []) }
         caption.bloom = { [weak self] in
             guard let buddy = self?.buddy, let p = buddy.tip else { return nil }
             return (p, buddy.tintColor)
         }
-        if settings.speak, Narrator.kokoroVoice != nil { KokoroVoice.shared.load() }
         buddy.onMove = { [weak self] p, moving in
             self?.caption.nudge()
             guard let self, !Buddy.reduceMotion else { return }
@@ -390,27 +363,22 @@ final class AppController: NSObject, NSApplicationDelegate {
         if settings.backend == .cli, fake == nil, !scripted { cli.prewarm() }
         Connection.shared.onChange.append { [weak self] in self?.menuBar.updateIcon(); SettingsWindow.refresh() }
         MainActor.assumeIsolated { Connection.shared.refresh() }
-        if settings.voice { prepareVoice() }
         trace("Launch \(Bundle.main.bundlePath) pid \(getpid())")
+        // A public build keeps no screenshots: the app, started as the app, clears any a dev build left.
+        // Never a test run or an unbundled binary, so tools and checks can't empty the user's History.
+        if !scripted, Bundle.main.bundlePath.hasSuffix(".app") {
+            let gone = History.shared.clearLeftoverScreenshots()
+            if gone > 0 { trace("History: \(gone) screenshot\(gone == 1 ? "" : "s") left by a development build removed.") }
+        }
         if !scripted { CrashReports.start(); Updates.start() }
         LoginItem.setUpOnce()
         trace("Permissions: " + OnboardingWindow.permissions.map { "\($0.name)=\($0.granted() ? "yes" : "no")" }.joined(separator: ", "))
         if !scripted, !settings.onboarded || !AX.trusted || !CGPreflightScreenCaptureAccess() { showSetup() }
-        trace("Navi running. Tap \(settings.hotkeyLabel) to type a question\(settings.voice ? ", hold to talk, ⌃⌥D dictates" : ""). Esc stops.")
+        trace("Navi running. Tap \(settings.hotkeyLabel) to type a question. Esc in Navi's bar stops; Esc in other apps is theirs.")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        Audio.restore()
         cli.shutdown()
-    }
-
-    /// Hold Fn to talk, tap to type (with the shortcut still working too).
-    private let fn = FnKey()
-
-    func setFnKey(_ on: Bool) {
-        settings.fnKey = on
-        fn.holdTalks = on
-        on ? fn.start() : fn.stop()
     }
 
     private let tapTrigger = TapTrigger()
@@ -428,11 +396,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         if panel.isVisible, Date().timeIntervalSince(panelOpenedAt) < 0.5 { return startMarking() }
         // The bar is still up (they went to another app): bring it back to the keys.
         if panel.isVisible, !markMode.isDrawing { return refocusBar() }
-        guard pressedAt == nil, !panel.isVisible, !dictating else { return }
+        guard pressedAt == nil, !panel.isVisible else { return }
+        // A conversation on screen: reply under Navi's words, keeping everything up.
+        if engine.interject() { return }
         panelOpenedAt = Date()
         Owl.shared.appear()
         buddy.summon()
-        stopHandsFree()
         reset()
         if AX.passwordFieldFocused {
             showBubble("A password field is focused, so I won't look at your screen.", at: NSEvent.mouseLocation, style: .status)
@@ -444,6 +413,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         shotsAt = Date()
         let app = frontApp, wantContext = settings.context
         contextTask = Task.detached { wantContext ? AX.frontContext(for: app) : AX.FrontContext() }
+        if let pid = app?.processIdentifier { WindowWatch.shared.follow(pid: pid) }
         setEscape(true)
         topicPill.hide()
         panel.show(on: Capture.screenUnderMouse(), markedSomething: false, topic: topicPillText, app: frontApp?.localizedName)
@@ -456,18 +426,37 @@ final class AppController: NSObject, NSApplicationDelegate {
         panel.makeFirstResponder(panel.field)
     }
 
-    /// Fn turned out to be part of a combo (Fn+arrow…): undo the press quietly.
-    private func cancelPress() {
-        guard pressedAt != nil else { return }
-        pressedAt = nil
-        pressGen += 1
-        gesture.stop()
-        if listening { transcriber.cancel(); stopListeningUI() }
-        shotsTask?.cancel()
-        overlays.clearAll()
-        hideBubble()
-        setEscape(false)
-        restNaviSoon(0.5)
+    /// Whether the type bar goes when the keys leave it. A bar with a question or marks in it
+    /// waits for them to come back (decision 11); an empty one has nothing to come back to, and
+    /// left up it sat over their work with no key to close it (2026-11-18).
+    static func barClosesOnLeaving(empty: Bool, drawing: Bool, naviHasKeys: Bool) -> Bool {
+        empty && !drawing && !naviHasKeys
+    }
+
+    /// The bar lost the keys: they clicked away or switched apps.
+    private func barLostKeys() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, self.panel.isVisible else { return }
+            // Mid-drag (files on their way to the bar, perhaps): look again once the mouse is up.
+            if NSEvent.pressedMouseButtons & 1 != 0 { return self.barLostKeys() }
+            // Navi's own windows (the file chooser, Settings) taking the keys isn't leaving.
+            let empty = self.panel.isEmpty && self.pendingGesture == nil
+            guard Self.barClosesOnLeaving(empty: empty, drawing: self.markMode.isDrawing,
+                                          naviHasKeys: self.panel.isKeyWindow || NSApp.keyWindow != nil) else { return }
+            self.closeEmptyBar()
+        }
+    }
+
+    /// The empty bar goes, quietly. Not an Esc: errands and a lesson carry on, and the app
+    /// they went to keeps the keys.
+    private func closeEmptyBar() {
+        shotsTask?.cancel(); shotsTask = nil
+        contextTask?.cancel(); contextTask = nil
+        panel.orderOut(nil)
+        if lessonWaiting || lessonPaused { refreshEscape() } else { setEscape(false); Owl.shared.settle() }
+        restNaviSoon()
+        showTopicPill()
+        trace("Type bar closed: left empty.")
     }
 
     private func registerHotkey() {
@@ -486,15 +475,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     /// Whether Esc should stop Navi now (what the engine and the controller asked for).
     private var escWanted = false
-    /// The first Esc of a possible double-Esc during a lesson step.
-    private var lastLessonEsc = Date.distantPast
 
-    /// While a lesson step waits in the user's app, a single Esc is theirs (closing a menu,
-    /// a sheet, Quick Look) and isn't taken; two within half a second end the lesson
-    /// (decision 9), seen by a monitor that only listens. Otherwise Esc is Navi's.
+    /// Esc in the user's app is always theirs (decision 9, widened 2026-11-05): in Neovim it's
+    /// constant, and taking it, in a lesson or not, both stopped Navi and kept the key from
+    /// the app. Navi's own ask bar and reply line take Esc themselves while they have the keys,
+    /// so stopping is the Navi key, then Esc. Without Accessibility Navi keeps Esc as before.
     private func refreshEscape() {
-        // Without Accessibility the listening monitor sees no keys, so Navi keeps Esc as before.
-        let grab = escWanted && !(AX.trusted && Self.lessonKeepsEsc(waiting: lessonWaiting, paused: lessonPaused, barOpen: panel.isVisible))
+        let grab = Self.grabsEscape(wanted: escWanted, trusted: AX.trusted)
         if grab, escKey == nil {
             escKey = Hotkey(keyCode: kVK_Escape, modifiers: 0) { [weak self] down in if down { self?.escape() } }
         } else if !grab {
@@ -502,45 +489,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Whether Esc belongs to the user's app: a step waiting there, with no Navi panel open.
-    static func lessonKeepsEsc(waiting: Bool, paused: Bool, barOpen: Bool) -> Bool {
-        waiting && !paused && !barOpen
-    }
-
-    /// Esc seen (not taken) while the user's app has it.
-    private func lessonEscPressed() {
-        guard escWanted, escKey == nil else { return }
-        let now = Date()
-        if now.timeIntervalSince(lastLessonEsc) < 0.5 {
-            lastLessonEsc = .distantPast
-            trace("Double Esc: ending the lesson.")
-            return escape()
-        }
-        lastLessonEsc = now
-        refreshEscape()   // the step may have been taken meanwhile
-        guard caption.isShowing else { return }
-        let before = caption.kicker, hint = "ESC AGAIN TO END THE LESSON"
-        caption.setKicker(hint)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, self.caption.kicker == hint else { return }
-            self.caption.setKicker(before)
-        }
-    }
+    /// Whether Navi takes Esc from whatever app is in front: never, unless it can't see keys at all.
+    static func grabsEscape(wanted: Bool, trusted: Bool) -> Bool { wanted && !trusted }
 
     // MARK: Press and release
 
     private func hotkeyDown() {
         buddy.summon()
-        guard pressedAt == nil, !dictating else { return }
-        // A second tap soon after the first starts a hands-free conversation, with voice on.
-        // With voice off it's just another tap (decision 15): nothing would be listening.
-        if settings.voice, let lastTap, Date().timeIntervalSince(lastTap) < 0.45 {
-            panel.orderOut(nil)
-            doubleTapping = true
-            self.lastTap = nil
-            return
-        }
-        stopHandsFree()
+        guard pressedAt == nil else { return }
+        if !panel.isVisible, engine.interject() { return }   // a reply, as with the Navi key
         reset()
         if AX.passwordFieldFocused {
             showBubble("A password field is focused, so I won't look at your screen.", at: NSEvent.mouseLocation, style: .status)
@@ -548,26 +505,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         pressedAt = Date()
-        pressGen += 1
         frontApp = currentFrontApp()
         // Grab the screen now, before the bubble or panel appear.
         shotsTask = Task { try await Capture.takeAll() }
         shotsAt = Date()
         let app = frontApp, wantContext = settings.context
         contextTask = Task.detached { wantContext ? AX.frontContext(for: app) : AX.FrontContext() }
+        if let pid = app?.processIdentifier { WindowWatch.shared.follow(pid: pid) }
         setEscape(true)
 
         gesture.onUpdate = { [weak self] pts in self?.drawGestureTrail(pts) }
         gesture.start()
-        if settings.voice { startListening() }
     }
 
     private func hotkeyUp() {
-        if doubleTapping {
-            doubleTapping = false
-            startHandsFree()
-            return
-        }
         guard let pressedAt else { return }
         self.pressedAt = nil
         let held = Date().timeIntervalSince(pressedAt)
@@ -576,81 +527,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         if marked == nil { overlays.clearAll() }
 
         // A quick tap types: open the bar now, before anything else, so no keys are lost.
-        // A second tap (hands-free) closes it again in hotkeyDown.
         if held < 0.35 && marked == nil {
             hideBubble()
-            lastTap = Date()
             Owl.shared.appear()
             topicPill.hide()
             panel.show(on: Capture.screenUnderMouse(), markedSomething: false, topic: topicPillText, app: frontApp?.localizedName)
-            if listening { transcriber.cancel(); stopListeningUI() }
             return
         }
-        let gen = pressGen
-        Task { @MainActor in
-            var spoken = ""
-            if self.listening {
-                await self.listenTask?.value
-                spoken = await self.transcriber.stop()
-                // Esc or a new press during the flush: its words aren't sent, and the new
-                // press keeps its own listening state.
-                guard gen == self.pressGen else { return }
-                self.stopListeningUI()
-            }
-            if !spoken.isEmpty {
-                self.ask(spoken, gesture: marked, byVoice: true)
-            } else {
-                // A hold with no speech (perhaps a gesture): type instead.
-                self.hideBubble()
-                self.pendingGesture = marked
-                self.panel.show(on: Capture.screenUnderMouse(), markedSomething: marked != nil, topic: self.topicPillText, app: self.frontApp?.localizedName)
-            }
-        }
-    }
-
-    private func startListening() {
-        Owl.shared.set(.listening)
-        listening = true
-        if settings.duck { Audio.duck() }
-        buddy.set(.listening)
-        let hints = Voice.hints(app: frontApp)
-        // Only show "Listening" if they're actually holding, not on a quick tap.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, self.pressedAt != nil, self.listening else { return }
-            self.showBubble("", at: NSEvent.mouseLocation, style: .listening)
-        }
-        listenTask = Task { @MainActor in
-            if let problem = await Voice.authorize() {
-                self.stopListeningUI()
-                self.showBubble(problem, at: NSEvent.mouseLocation, style: .status)
-                return
-            }
-            // A quick tap or Esc came while permission was being checked: don't open the mic.
-            guard self.listening else { return }
-            do {
-                try await self.transcriber.start(hints: hints) { text in
-                    DispatchQueue.main.async {
-                        guard self.pressedAt != nil else { return }
-                        self.showBubble(text, at: NSEvent.mouseLocation, style: .listening)
-                    }
-                }
-            } catch {
-                self.stopListeningUI()
-                trace("Voice failed: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func stopListeningUI() {
-        listening = false
-        if Owl.shared.state == .listening { Owl.shared.set(.idle) }
-        Audio.restore()
-        MicLevel.reset()
-        if buddy.state == .listening { buddy.set(.idle) }
-    }
-
-    func prepareVoice() {
-        Task { await Voice.prepare() }
+        // A hold (perhaps a gesture): type, with what was marked.
+        hideBubble()
+        pendingGesture = marked
+        panel.show(on: Capture.screenUnderMouse(), markedSomething: marked != nil, topic: topicPillText, app: frontApp?.localizedName)
     }
 
     private func drawGestureTrail(_ pts: [NSPoint]) {
@@ -676,17 +563,22 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
 
-    /// A question, typed or spoken (`byVoice`), with a pointer gesture or Mark-mode marks.
+    /// A typed question, with a pointer gesture or Mark-mode marks.
     /// The engine decides what it means; the Mac supplies the screens, the app's context
     /// (both often grabbed when typing began) and the marks drawn into the screenshots.
-    func ask(_ question: String, gesture marked: [NSPoint]? = nil, byVoice: Bool = false, marks: [Mark] = []) {
-        let fromCard = typingIntoLesson
-        typingIntoLesson = false
-        askedByVoice = byVoice
+    func ask(_ question: String, gesture marked: [NSPoint]? = nil, marks: [Mark] = [], inLine: Bool = false) {
         let marked = marked ?? pendingGesture
         pendingGesture = nil
-        frontApp = frontApp ?? currentFrontApp()
-        frontApp?.activate(options: [])   // give focus back after the panel
+        // The app they're in now. Only Navi's own bar takes the focus, and then it's the app
+        // remembered when the bar opened, which gets the focus back. A reply under the words
+        // or a chip never moves the focus, so the remembered app may be one they left a while
+        // ago: sending it "back" switched windows (and Spaces) under them, and the turn read
+        // the wrong app (2026-11-20, MuJoCo in front, Ghostty brought forward).
+        if let now = currentFrontApp() {
+            frontApp = now
+        } else {
+            frontApp?.activate(options: [])   // give focus back after the panel
+        }
         let anchor = NSEvent.mouseLocation
         // The screens grabbed when typing began, unless that was long ago.
         let fresh = Date().timeIntervalSince(shotsAt) < 90
@@ -698,7 +590,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let annotate: (([any Shell.Screenshot]) async -> Tutor.Engine.Marked)? = marked == nil && marks.isEmpty ? nil : { shots in
             await Self.annotate(shots.compactMap { $0 as? ScreenShot }, gesture: marked, marks: marks, app: app)
         }
-        engine.ask(Tutor.Engine.Asking(question: question, fromCard: fromCard, anchor: anchor, screenshots: {
+        engine.ask(Tutor.Engine.Asking(question: question, fromCard: false, inLine: inLine, anchor: anchor, screenshots: {
             var shots: [ScreenShot]
             if let shotsTask { shots = try await shotsTask.value } else { shots = try await Capture.takeAll() }
             #if DEBUG
@@ -775,32 +667,32 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
 
-    /// Why we shouldn't talk out loud right now, if there is a reason.
-    private enum Quiet: String { case sharing = "screen sharing", call = "on a call", muted = "Mac muted" }
-
-    /// Why a spoken answer shouldn't be read aloud right now. Calls and
-    /// screen sharing stay quiet silently; a muted Mac gets an
-    /// Unmute notice, once per session.
-    private func quietReason() -> Quiet? {
-        if Audio.screenShared { return .sharing }
-        if Audio.micBusyElsewhere { return .call }
-        if Audio.outputSilent { return .muted }
-        return nil
-    }
-
 
     // MARK: Beats
 
     /// The teaching engine (NaviCore): plays replies as beats through the shell protocols.
     private lazy var engine: Tutor.Engine = {
         let e = Tutor.Engine(overlay: overlays, light: buddy, caption: caption, ui: MacUIReader(), screens: MacScreens(),
-                             voice: narrator, settings: settings)
+                             settings: settings)
         e.send = { [unowned self] content, kind, onText in
             try await self.conversation.send(content, kind: kind, via: self.backend, onText: onText)
         }
         e.host = self
-        e.watch = self
-        e.pauseCard = pauseCard
+        e.lessonWatch = self
+        e.noteCard = noteCard
+        // The note sits beside the lesson app's front window (the front app's, before a lesson).
+        noteCard.windowFrame = { [weak self] in
+            guard let self else { return nil }
+            // The app the question was asked over (never Navi itself, which is in front while they type).
+            let own = ProcessInfo.processInfo.processIdentifier
+            guard let pid = self.engine.lessonApp ?? self.frontApp?.processIdentifier, pid != own else { return nil }
+            let top = NSScreen.screens.first?.frame.maxY ?? 0   // window bounds use top-left coordinates
+            // Its biggest window that is actually on a screen: a window parked off the edge doesn't count.
+            return Self.onScreenWindows().filter { $0.pid == pid && $0.layer == 0 }
+                .map { NSRect(x: $0.bounds.minX, y: top - $0.bounds.maxY, width: $0.bounds.width, height: $0.bounds.height) }
+                .filter { r in NSScreen.screens.contains { $0.visibleFrame.intersects(r) } }
+                .max { $0.width * $0.height < $1.width * $1.height }
+        }
         e.actions = errands
         // A web lookup can take ten seconds: say that's what the wait is.
         NotificationCenter.default.addObserver(forName: .naviLookingUp, object: nil, queue: .main) { [weak self] note in
@@ -825,10 +717,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         e.frontApp = { [unowned self] in
             self.frontApp.map { Shell.AppInfo(bundleID: $0.bundleIdentifier, name: $0.localizedName, pid: $0.processIdentifier) }
         }
-        e.onBeatStart = { [unowned self] in   // the answer is here; clicks from now on are the lesson's
-            self.stopActWatch()
-            self.endWait()
-        }
+        e.onBeatStart = { [unowned self] in self.endWait() }   // the answer is here
         return e
     }()
 
@@ -845,7 +734,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func hideBubble() { caption.hide() }
 
-    // MARK: Typing and dictation
+    // MARK: Typing
 
     private func type(_ t: TypeRequest, shots: [ScreenShot], reply: String, anchor: NSPoint) {
         let shot = Self.shot(t.screen, in: shots)
@@ -858,48 +747,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Hold ⌃⌥D and talk: the words go into the focused field.
-    private func dictateDown() {
-        // Text-first: no microphone unless voice is switched on.
-        guard settings.voice, !dictating, pressedAt == nil, !listening else { return }
-        if AX.passwordFieldFocused { return }
-        dictating = true
-        frontApp = currentFrontApp()
-        if settings.duck { Audio.duck() }
-        buddy.set(.listening)
-        showBubble("", at: NSEvent.mouseLocation, style: .listening)
-        let hints = Voice.hints(app: frontApp)
-        listenTask = Task { @MainActor in
-            if let problem = await Voice.authorize() {
-                self.showBubble(problem, at: NSEvent.mouseLocation, style: .status)
-                return
-            }
-            guard self.dictating else { return }   // let go or Esc while permission was checked
-            try? await self.transcriber.start(hints: hints) { text in
-                DispatchQueue.main.async {
-                    if self.dictating { self.showBubble(text, at: NSEvent.mouseLocation, style: .listening) }
-                }
-            }
-        }
-    }
-
-    private func dictateUp() {
-        guard dictating else { return }
-        dictating = false
-        Task { @MainActor in
-            await self.listenTask?.value
-            let text = await self.transcriber.stop()
-            Audio.restore()
-            MicLevel.reset()
-            self.buddy.set(.idle)
-            guard !text.isEmpty else { return self.hideBubble() }
-            self.frontApp?.activate(options: [])
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            let outcome = AX.insert(text, at: nil, frontPID: self.frontApp?.processIdentifier)
-            self.showBubble(outcome == .copied ? outcome.message : "✓ \(text)", at: NSEvent.mouseLocation, style: .status)
-            self.scheduleClear(after: 2)
-        }
-    }
 
     // MARK: Lessons
 
@@ -913,14 +760,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
 
-    // MARK: Dialogs over a step
+    // MARK: Windows on screen
 
-    /// On-screen windows and the watch for a new one over the step: NaviCore's `Tutor`.
+    /// On-screen windows, for the window under a step (`Tutor.Watch`): NaviCore's `Tutor`.
     typealias ScreenWindow = Tutor.ScreenWindow
-    typealias DialogWatch = Tutor.DialogWatch
-
-    private var dialogWatch: DialogWatch?
-    private var dialogTimer: Timer?
 
     static func onScreenWindows() -> [ScreenWindow] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
@@ -941,17 +784,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     // MARK: Screen changes
 
     /// When the screen moves under the drawing (a scroll, another
-    /// app, another Space), the marks are wrong, so clear them and let the voice
+    /// app, another Space), the marks are wrong, so clear them and let the words
     /// carry on. A lesson step is re-placed after a scroll and paused after a switch.
     private func watchScreenChanges() {
         // Typing steps in lessons: only when a key is pressed and in which app, never which key.
         NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self else { return }
-            if e.keyCode == UInt16(kVK_Escape), e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty, !e.isARepeat {
-                self.lessonEscPressed()
-            }
-            guard self.engine.typeStep != nil, !e.modifierFlags.contains(.command) else { return }
-            self.engine.typed(returnKey: e.keyCode == 36, pid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            self.engine.keySeen(pid: pid)   // keys scroll too: marks left over what moved go
+            guard self.engine.lesson != nil, !e.modifierFlags.contains(.command) else { return }
+            self.engine.keyPressed(returnKey: e.keyCode == 36 || e.keyCode == 76, pid: pid)
         }
         NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
             guard let self else { return }
@@ -969,12 +811,25 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.processIdentifier != getpid() else { return }
             let name = app.localizedName ?? "another app"
-            let there = Self.screen(ofFrontWindowOf: app.processIdentifier).map(Capture.displayID)
-            self.engine.appCameForward(pid: app.processIdentifier, name: name, display: there)
+            // The full menu read happens now, while they look, so a question only re-reads (`MenuKeys`).
+            let pid = app.processIdentifier
+            Task.detached(priority: .utility) { _ = AX.menus(pid: pid) }
+            // Told once its window has come up (activation is reported a moment before the
+            // windows are reordered), so whether it covers the step can be read off the screen.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                let there = Self.screen(ofFrontWindowOf: pid).map(Capture.displayID)
+                self.engine.appCameForward(pid: pid, name: name, display: there)
+            }
         }
         ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.engine.spaceChanged()
         }
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != getpid() {
+            Task.detached(priority: .utility) { _ = AX.menus(pid: front) }
+        }
+        // The window an answer is about moving or closing puts its marks away.
+        WindowWatch.shared.onChange = { [weak self] change in self?.engine.windowChanged(change) }
     }
 
 
@@ -1004,68 +859,15 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
 
-    // MARK: Did the step move?
-
-    /// What the area around the armed step looked like when it was armed.
-    private var stepLook: (image: CGImage, display: CGDirectDisplayID)?
-    /// The whole screen then, for noticing keyboard shortcuts.
-    private var screenLook: CGImage?
-
-    func rememberLook(of step: Walkthrough.Step, in shots: [any Shell.Screenshot]) {
-        guard let shot = shots.compactMap({ $0 as? ScreenShot }).first(where: { step.isOn($0.screen) }) else { return }
-        stepLook = Self.crop(shot, around: step.center).map { ($0, step.display) }
-        screenLook = Self.thumb(shot.image, 64, 40)
-    }
-
-    /// A grayscale patch, 120 pt square, around a global point.
-    static func crop(_ shot: ScreenShot, around p: NSPoint) -> CGImage? {
-        let c = shot.pixel(p), half = 60 / shot.scale
-        let r = CGRect(x: c.x - half, y: c.y - half, width: half * 2, height: half * 2)
-            .intersection(CGRect(x: 0, y: 0, width: shot.image.width, height: shot.image.height))
-        guard !r.isEmpty, let part = shot.image.cropping(to: r.integral) else { return nil }
-        return thumb(part, 16, 16)
-    }
-
-    static func thumb(_ img: CGImage, _ w: Int, _ h: Int) -> CGImage? {
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return nil }
-        ctx.interpolationQuality = .medium
-        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return ctx.makeImage()
-    }
-
-    /// Whether two small grayscale images differ noticeably (mean difference over ~5%).
-    static func differs(_ a: CGImage, _ b: CGImage, threshold: Double = 12) -> Bool {
-        func bytes(_ i: CGImage) -> [UInt8] {
-            guard let t = thumb(i, 16, 16), let d = t.dataProvider?.data as Data? else { return [] }
-            return [UInt8](d)
-        }
-        let x = bytes(a), y = bytes(b)
-        guard x.count == y.count, !x.isEmpty else { return true }
-        let total = zip(x, y).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
-        return Double(total) / Double(x.count) > threshold
-    }
-
+    // MARK: Keys during a step
 
     /// A ⌘ shortcut or Return in the lesson's app may have done the step without a click:
-    /// if the screen changed, look again.
+    /// a wake-up for the watch, which looks again if the screen changed (`engine.woke`).
     private func keyPressedDuringStep(_ e: NSEvent) {
-        guard let step = lesson?.armed, let home = lessonApp, NSWorkspace.shared.frontmostApplication?.processIdentifier == home,
+        guard lesson?.armed != nil, let home = lessonApp, NSWorkspace.shared.frontmostApplication?.processIdentifier == home,
               e.modifierFlags.contains(.command) || e.keyCode == 36 else { return }
-        keyLookWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.lesson?.armed?.armedAt == step.armedAt else { return }
-            Task { @MainActor in
-                guard let shots = try? await Capture.takeAll(), let shot = shots.first(where: { step.isOn($0.screen) }),
-                      let before = self.screenLook, let now = Self.thumb(shot.image, 64, 40), Self.differs(before, now, threshold: 6) else { return }
-                trace("A key changed the screen during \"\(step.label)\": looking again.", content: true)
-                _ = self.engine.lookAgain(Tutor.shortcutEvent(step.label), why: "a shortcut")
-            }
-        }
-        keyLookWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        engine.woke(.key)
     }
-    private var keyLookWork: DispatchWorkItem?
     private var keyMonitor: Any?
 
     /// The process that owns the topmost window under a point (AppKit global coordinates).
@@ -1096,92 +898,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
 
 
-    // MARK: Hands-free
-
-    /// Double-tap: talk without holding the key. After each answer it listens
-    /// again; with headphones you can cut in while it is speaking.
-    private func startHandsFree() {
-        guard settings.voice else { trace("Hands-free needs voice, which is off."); return }
-        reset()
-        handsFree = true
-        frontApp = currentFrontApp()
-        setEscape(true)
-        showBubble("Hands-free: just talk. Esc to stop.", at: NSEvent.mouseLocation, style: .status)
-        listenHandsFree()
-    }
-
     #if DEBUG
-    func demoHandsFree() { startHandsFree() }
     func demoScroll() { engine.scrolled(60, anyWindow: true) }
     #endif
-
-    private func stopHandsFree() {
-        handsFree = false
-        autoListen?.cancel()
-        autoListen = nil
-        if listening && pressedAt == nil && !dictating {
-            transcriber.cancel()
-            stopListeningUI()
-        }
-    }
-
-    /// Listens until the user pauses for 1.2 s, then asks. Gives up after 8 s
-    /// of silence (and leaves hands-free). Speech while an answer is playing
-    /// interrupts it.
-    private func listenHandsFree() {
-        guard handsFree, settings.voice, autoListen == nil, !listening else { return }
-        listening = true
-        let hints = Voice.hints(app: frontApp)
-        autoListen = Task { @MainActor in
-            defer { self.autoListen = nil }
-            if let problem = await Voice.authorize() {
-                self.stopListeningUI()
-                self.handsFree = false
-                self.showBubble(problem, at: NSEvent.mouseLocation, style: .status)
-                return
-            }
-            guard self.handsFree, !Task.isCancelled else { return self.stopListeningUI() }
-            var heard = "", lastChange = Date(), started = Date()
-            do {
-                try await self.transcriber.start(hints: hints) { text in
-                    DispatchQueue.main.async {
-                        guard self.handsFree, text != heard else { return }
-                        heard = text
-                        lastChange = Date()
-                        if self.narrator.isSpeaking, !text.isEmpty {
-                            // Barge-in: stop talking and let them finish.
-                            self.narrator.stop()
-                            self.turn?.cancel()
-                            _ = self.engine.bump()
-                        }
-                        if !self.narrator.isSpeaking { self.buddy.set(.listening) }
-                        self.showBubble(text, at: NSEvent.mouseLocation, style: .listening)
-                    }
-                }
-            } catch {
-                self.stopListeningUI()
-                return
-            }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                if !heard.isEmpty && Date().timeIntervalSince(lastChange) > 1.2 { break }
-                // Time spent waiting for or hearing an answer doesn't count as silence.
-                if self.narrator.isSpeaking || self.buddy.state == .thinking { started = Date() }
-                if heard.isEmpty && Date().timeIntervalSince(started) > 8 {
-                    self.transcriber.cancel()
-                    self.stopListeningUI()
-                    self.handsFree = false
-                    self.showBubble("Hands-free off.", at: NSEvent.mouseLocation, style: .status)
-                    self.scheduleClear(after: 2)
-                    return
-                }
-            }
-            if Task.isCancelled { return }
-            let text = await self.transcriber.stop()
-            self.stopListeningUI()
-            if !text.isEmpty { self.ask(text, byVoice: true) }
-        }
-    }
 
     // MARK: Clearing and cancelling
 
@@ -1229,14 +948,55 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleClear(after seconds: TimeInterval) {
+        clearDue = false
+        armClear(after: seconds)
+    }
+
+    private func armClear(after seconds: TimeInterval) {
         clearTimer?.invalidate()
-        clearTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.clearScreen() }
+        clearTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in self?.readingTimeUp() }
+    }
+
+    /// The answer's reading time ran out while they were typing under it.
+    private var clearDue = false
+
+    /// Whether an answer whose reading time is up goes now. Not while they're typing under it:
+    /// the timer took the reply line, and the words typed in it, away mid-sentence (2026-11-19).
+    /// A line with words in it waits for them like the type bar does (decision 11); an empty
+    /// one they've left has nothing to come back to.
+    static func clearsWhenTimeIsUp(lineOpen: Bool, typed: Bool, hasKeys: Bool) -> Bool {
+        !lineOpen || (!typed && !hasKeys)
+    }
+
+    /// How long an answer stays once the line under it is put away without a reply: what was
+    /// left of its time, and never less than a moment to look at it again.
+    static func holdAfterLine(left: TimeInterval) -> TimeInterval { max(left, 8) }
+
+    private func readingTimeUp() {
+        guard Self.clearsWhenTimeIsUp(lineOpen: caption.answering, typed: caption.lineTyped, hasKeys: caption.lineHasKeys) else {
+            if !clearDue { trace("Answer kept past its time: they're typing under it.") }
+            clearDue = true
+            armClear(after: 3)   // looks again: an empty line they've left goes with the answer
+            return
+        }
+        if clearDue { trace("Answer cleared: the line under it was left empty.") }
+        clearScreen()
+    }
+
+    /// The line under the words was put away without a reply: the answer's time starts again.
+    /// (A reply that's sent starts a turn, which stops the timer itself.)
+    private func lineClosed() {
+        engine.replyPutAway()   // after a cut-in, this is what gives the answer its way out
+        guard let t = clearTimer, t.isValid else { return }
+        scheduleClear(after: Self.holdAfterLine(left: clearDue ? 0 : t.fireDate.timeIntervalSinceNow))
     }
 
     /// Clears drawings and the bubble, but keeps an armed lesson step.
     func clearScreen() {
         clearTimer?.invalidate()
+        clearDue = false
         if !markMode.isDrawing { markMode.clear() }
+        noteCard.hide()
         // A step still waiting on the user (a click, a scroll, typing, or the pause card): its
         // sentence stays up until it's taken (decision 10), and Esc stays Navi's.
         let waiting = lessonWaiting || lessonPaused
@@ -1248,7 +1008,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         } else {
             overlays.clearAll()
         }
-        if !waiting, !handsFree { setEscape(false) } else { refreshEscape() }
+        if !waiting { setEscape(false) } else { refreshEscape() }
         restNaviSoon()
         showTopicPill()
     }
@@ -1261,18 +1021,16 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     /// Stops the current answer before a new press.
     private func reset() {
-        stopActWatch()
         // Screens grabbed for a question that never came aren't sent with a later one.
         shotsTask?.cancel(); shotsTask = nil
         contextTask?.cancel(); contextTask = nil
-        typingIntoLesson = false
         turn?.cancel()
         turn = nil
         engine.bump()
-        narrator.stop()
         // Scroll and typing steps too: a scroll while the new question is prepared mustn't take one.
         engine.disarmAll()
         clearTimer?.invalidate()
+        clearDue = false
         overlays.clearAll()
         caption.hide()
         panel.orderOut(nil)
@@ -1281,23 +1039,28 @@ final class AppController: NSObject, NSApplicationDelegate {
         buddy.set(.idle)
     }
 
-    /// One gesture cancels everything: listening, the model, the voice, the
-    /// drawings, a lesson and hands-free.
+    /// The × on a finished answer: what its timer would do, now, and an answer in the notch
+    /// goes too. The conversation stays, so the next question follows on; a lesson and a
+    /// download carry on (Stop and Esc are what end those).
+    func closeAnswer() {
+        clearScreen()
+        if !(lessonWaiting || lessonPaused) { caption.hide() }
+        trace("Answer closed: ×.")
+    }
+
+    /// One gesture cancels everything: the model, the drawings and a lesson.
     func escape() {
-        // Esc while drawing just finishes drawing; the question is still to come.
-        if markMode.isDrawing { return markMode.finish() }
+        // Drawing too: Esc puts away everything they opened, marks and question (2026-11-18).
         markMode.clear()
         let panelWasOpen = panel.isVisible
-        stopHandsFree()
-        if listening || dictating { transcriber.cancel(); dictating = false; stopListeningUI() }
         gesture.stop()
         pressedAt = nil
-        pressGen += 1
         reset()
         errands.cancel()
         engine.endLesson(clear: true)
         setEscape(false)
-        if panelWasOpen { frontApp?.activate(options: []) }
+        // Back to the app they asked from; closed from another app (the bar's ×), that app keeps the keys.
+        if panelWasOpen, NSApp.isActive { frontApp?.activate(options: []) }
         restNaviSoon(1)
         trace("Escape: stopped everything.")
     }
@@ -1390,19 +1153,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     /// Something is on screen or under way: Navi shouldn't fade.
-    private var busy: Bool { turn != nil || lesson != nil || handsFree || listening }
+    private var busy: Bool { turn != nil || lesson != nil }
 
     /// Navi present when needed: after a quiet spell it fades, unless it should always show.
     private func restNaviSoon(_ delay: TimeInterval = 3) {
-        guard !settings.naviAlways, lesson?.armed == nil, !handsFree else { return }
+        guard !settings.naviAlways, lesson?.armed == nil else { return }
         buddy.rest(after: delay)
-    }
-
-    func previewVoice(_ id: String) {
-        settings.voiceID = id
-        narrator.stop()
-        let name = Narrator.voiceName
-        Task { @MainActor in await self.narrator.speak("Hi, I'm \(name). I'll talk you through things.") }
     }
 
     func applySharing() {
@@ -1443,7 +1199,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.overlays.drawShape(.arrow, [from, to], label: nil, on: id, delay: wait)
                 if let note {
                     let at = CGPoint(x: to.x - 40, y: to.y - 36)
-                    self.overlays.write(note, at: self.overlays.writeSpot(note, at: at, on: id), anchor: at, on: id, delay: wait + 0.4)
+                    self.overlays.write(note, colours: [], at: self.overlays.writeSpot(note, at: at, on: id), anchor: at, on: id, delay: wait + 0.4)
                 }
             }
         }
@@ -1478,22 +1234,19 @@ extension AppController {
     var testCaption: Caption { caption }
     var testBuddy: Buddy { buddy }
     var testOverlays: OverlayManager { overlays }
-    var testSpeaking: Bool { narrator.isSpeaking }
     /// The answer clearing on its own (reading time over).
     func testClear() { clearScreen() }
     /// The type bar's ↩, as if pressed with `text` in it.
     func testSubmit(_ text: String) { panel.orderOut(nil); panel.onSubmit?(text) }
     static var tryFirstNoteForTests: String { Tutor.tryFirstNote }
     func testPause() { engine.pauseLesson(why: "gallery") }
-    var testPauseCard: PauseCard { pauseCard }
     /// A click on the armed step, as if the user made it (practice questions in the gallery).
     func testClick(at p: NSPoint) { graceUntil = nil; engine.stepClicked(at: p) }
     var testArmed: Bool { lesson?.armed != nil }
-    /// Opens a surface for a look: PROMPT, MUTED, RECORDER (demo scripts).
+    /// Opens a surface for a look: PROMPT, RECORDER (demo scripts).
     func demoShow(_ what: String) {
         switch what {
         case "PROMPT": panel.show(on: Capture.screenUnderMouse(), markedSomething: false, topic: topicPillText, app: frontApp?.localizedName)
-        case "MUTED": mutedNotice.show(on: Capture.screenUnderMouse())
         case "RECORDER": recorder.begin()
         default: break
         }
@@ -1506,61 +1259,44 @@ extension AppController {
 extension AppController: Shell.Host, Shell.LessonWatch {
     func restSoon(after delay: TimeInterval) { restNaviSoon(delay) }
     func refreshFrontApp() { frontApp = currentFrontApp() }
-    func lessonEnded() { typingIntoLesson = false; stopActWatch() }
+    func lessonStarted() {
+        DispatchQueue.main.async { [weak self] in self?.refreshEscape() }   // a single Esc is the app's now
+    }
+    func lessonEnded() {
+        DispatchQueue.main.async { [weak self] in self?.refreshEscape() }   // a single Esc is Navi's again
+    }
 
-    /// Typed questions are answered in text; a spoken one
-    /// is read aloud unless the Mac is on a call, sharing its screen or muted.
-    func prepareTurn() -> Bool {
-        var quiet = askedByVoice && settings.speak ? quietReason() : nil
-        #if DEBUG
-        if CommandLine.arguments.contains(where: { $0 == "--stress" || $0 == "--gallery" }) { quiet = nil }   // the stress test speaks even on a muted Mac
-        #endif
-        let speak = settings.speak && askedByVoice && quiet == nil
-        if let quiet { trace("Quiet: \(quiet.rawValue)") }
-        if quiet == .muted, !mutedNoticeShown {
-            mutedNoticeShown = true
-            mutedNotice.show(on: Capture.screenUnderMouse())
-        }
-        if handsFree && speak && Audio.headphones { listenHandsFree() }   // lets the user cut in
+    /// An answer is about to play: scrolls from now on move the screen under it.
+    func prepareTurn() {
         answerStarted = Date()
-        return speak
     }
 
 
     func answerShown(_ played: Tutor.Engine.Played, shots: [any Shell.Screenshot], anchor: CGPoint) {
         let parsed = TagParser.parse(played.reply)
-        lastAnswer = played.shown
         if played.shown.isEmpty && parsed.typing == nil { hideBubble() }
         if let typing = parsed.typing { type(typing, shots: shots.compactMap { $0 as? ScreenShot }, reply: played.shown, anchor: anchor) }
     }
 
-    func turnFinished(_ played: Tutor.Engine.Played, speak: Bool, answerWanted: Bool, gen: Int) {
-        // Drawings clear when spoken narration stops; with no voice, leave them
-        // up long enough to read.
+    func answerLeft(words: Int) {
+        scheduleClear(after: Tutor.answerHold(words: words))
+        showTopicPill()
+    }
+
+    func turnFinished(_ played: Tutor.Engine.Played, answerWanted: Bool, gen: Int) {
+        // The answer and its drawings stay up long enough to read.
         let words = played.shown.split(separator: " ").count
-        if speak {
-            // Drawings build into one picture while it talks; a diagram of several
-            // parts stays up a little longer once the narration ends.
-            let linger = Tutor.drawingsLinger(drawings: played.drawings)
-            DispatchQueue.main.asyncAfter(deadline: .now() + linger) { [weak self] in
-                guard let self, gen == self.generation else { return }
-                self.overlays.views.forEach { $0.fadeDrawings() }
-            }
-        }
-        if !answerWanted { scheduleClear(after: Tutor.answerHold(words: words, speaking: speak)) }
+        if !answerWanted { scheduleClear(after: Tutor.answerHold(words: words)) }
         // Clicks reach Navi without Accessibility, keys don't: a typing step would wait forever.
         if engine.typeStep != nil, !AX.trusted {
             trace("Accessibility is off: the typing step can't see keys.")
             caption.setKicker("ACCESSIBILITY IS OFF · NAVI CAN'T SEE YOUR TYPING")
             if !accessibilityNagged { accessibilityNagged = true; showSetup() }
         }
-        // With the setting on and headphones in, every answer opens a follow-up window.
-        if !handsFree, settings.handsFree, settings.voice, Audio.headphones { handsFree = true }
-        if handsFree && autoListen == nil { listenHandsFree() }
     }
 
-    /// Watches a step: clicks and keys, the pointer resting on a HOVER, and a window
-    /// popping up over it, all reported to the engine.
+    /// Watches a step: clicks and keys, and the pointer resting on a HOVER, reported to the
+    /// engine as wake-ups. Whether the screen moved on is the engine's to tell (`Tutor.Watch`).
     func watch(_ step: Walkthrough.Step) {
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.keyPressedDuringStep(e) }
         stepMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
@@ -1569,19 +1305,6 @@ extension AppController: Shell.Host, Shell.LessonWatch {
         if step.hover {
             stepTimer = Timer.scheduledTimer(withTimeInterval: Walkthrough.HoverRest.interval, repeats: true) { [weak self] _ in
                 self?.engine.hoverSample(at: NSEvent.mouseLocation)
-            }
-        }
-        // A dialog or new window popping up over the step (from the lesson's app or the
-        // system) gets a fresh look, without waiting for a click.
-        if lessonApp != nil {
-            let top = NSScreen.screens.first?.frame.maxY ?? 0
-            let centre = CGPoint(x: step.center.x, y: top - step.center.y)
-            dialogWatch = DialogWatch(baseline: Set(Self.onScreenWindows().map(\.id)))
-            dialogTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                guard let self, let s = self.lesson?.armed, s.armedAt == step.armedAt,
-                      let w = self.dialogWatch?.sample(Self.onScreenWindows(), centre: centre, ownPID: getpid(), now: Date()) else { return }
-                trace("A window appeared over \"\(s.label)\": \(w.name) (pid \(w.pid), layer \(w.layer)).", content: true)
-                self.engine.dialogAppeared(w.name)
             }
         }
         #if DEBUG
@@ -1596,29 +1319,125 @@ extension AppController: Shell.Host, Shell.LessonWatch {
         refreshEscape()   // a single Esc is the app's again while the step waits (decision 9)
     }
 
+    #if DEBUG || NAVI_LEARNER
+    /// Test builds only (`NAVI_LEARNER=1 ./make-app.sh`, launched with `--demo-learner`): Navi
+    /// plays the learner, clicking the middle of whatever it has armed (a step, or the item a
+    /// walk has ringed) a moment after arming it, with a real click the app under it gets. A
+    /// ring off its control makes this learner miss, as it would a person, so a lesson can be
+    /// run end to end with nobody at the Mac, and scored from its log.
+    func startLearner(after delay: TimeInterval, typing scripted: [String] = [], answers: [String] = [], stopAt: [String] = []) {
+        var clicked: Date?
+        var typedFor: Date?, typingSeen: Date?, scripts = scripted, toAnswer = answers, answered = false
+        var reading = (sentence: "", since: Date())
+        // A typing step: the keys its words ask for (or the next of --demo-type), typed into the app
+        // once the sentence showing has had time to be read (typed sooner, the 4 Nov Neovim take's
+        // keys went in while the words asking for them were still half read). The answer line: the
+        // next of --demo-answers.
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.engine.lastSentence != reading.sentence { reading = (self.engine.lastSentence, Date()) }
+            if let t = self.engine.typeStep, typedFor != t.until {
+                if typingSeen == nil { typingSeen = Date() }
+                let read = Tutor.readingTime(words: reading.sentence.split(separator: " ").count)
+                guard let seen = typingSeen, Date().timeIntervalSince(seen) > delay + 2,
+                      Date().timeIntervalSince(reading.since) > read else { return }
+                typedFor = t.until
+                typingSeen = nil
+                let keys: [LearnerKeys.Key] = scripts.isEmpty ? LearnerKeys.keys(in: self.engine.lastSentence) : Self.learnerScript(scripts.removeFirst())
+                trace("Learner: types \(keys) for \"\(self.engine.lastSentence.prefix(80))\"")
+                Self.learnerType(keys)
+            }
+            if self.engine.practiceOpen, !answered, !toAnswer.isEmpty {
+                answered = true
+                let a = toAnswer.removeFirst()
+                trace("Learner: answers \"\(a)\"")
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { Self.learnerType([.text(a), .enter]) }
+            } else if !self.engine.practiceOpen { answered = false }
+        }
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let s = self.lesson?.armed, !s.quiz, s.armedAt != clicked,
+                  Date().timeIntervalSince(s.armedAt) > delay else { return }
+            clicked = s.armedAt
+            // --demo-stop-at: a step the take ends before (a save dialog's Save writes a file).
+            if stopAt.contains(where: { s.label.localizedCaseInsensitiveContains($0) }) {
+                trace("Learner: stops at \"\(s.label)\"")
+                return
+            }
+            let p = CGPoint(x: s.ring.midX, y: s.ring.midY)
+            let top = NSScreen.screens.first?.frame.maxY ?? 0   // CG events use top-left coordinates
+            let cg = CGPoint(x: p.x, y: top - p.y)
+            let clicks = s.hover ? 0 : s.kind == .double ? 2 : 1
+            trace("Learner: \(s.hover ? "rests on" : clicks == 2 ? "double-clicks" : "clicks") \"\(s.label)\" at \(Int(p.x)),\(Int(p.y))")
+            // Paced as a hand's are (all at once, Qt took a double-click as two clicks).
+            DispatchQueue.global().async {
+                let src = CGEventSource(stateID: .hidSystemState)
+                CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: cg, mouseButton: .left)?.post(tap: .cghidEventTap)
+                usleep(120_000)
+                for n in stride(from: 1, through: clicks, by: 1) {
+                    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+                        let e = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: cg, mouseButton: .left)
+                        e?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
+                        e?.post(tap: .cghidEventTap)
+                        usleep(40_000)
+                    }
+                    usleep(70_000)
+                }
+            }
+        }
+    }
+    #endif
+
+    #if DEBUG || NAVI_LEARNER
+    /// A --demo-type entry: text, with <esc>, <enter> and <tab> for those keys ("<esc>7k").
+    static func learnerScript(_ s: String) -> [LearnerKeys.Key] {
+        var keys: [LearnerKeys.Key] = [], rest = s
+        while !rest.isEmpty {
+            if let r = rest.range(of: #"<(esc|enter|tab)>"#, options: [.regularExpression, .caseInsensitive]) {
+                if r.lowerBound > rest.startIndex { keys.append(.text(String(rest[..<r.lowerBound]))) }
+                switch rest[r].lowercased() { case "<esc>": keys.append(.escape); case "<tab>": keys.append(.tab); default: keys.append(.enter) }
+                rest = String(rest[r.upperBound...])
+            } else { keys.append(.text(rest)); rest = "" }
+        }
+        return keys
+    }
+
+    /// Real key presses, paced like a hand's: each character as its own press.
+    static func learnerType(_ keys: [LearnerKeys.Key]) {
+        DispatchQueue.global().async {
+            let src = CGEventSource(stateID: .hidSystemState)
+            func press(_ code: CGKeyCode, _ text: String? = nil) {
+                for down in [true, false] {
+                    let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down)
+                    if let text { var u = Array(text.utf16); e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u) }
+                    e?.post(tap: .cghidEventTap)
+                    usleep(30_000)
+                }
+                usleep(110_000)
+            }
+            for k in keys {
+                switch k {
+                case .escape: press(53)
+                case .enter: press(36)
+                case .tab: press(48)
+                case .space: press(49, " ")
+                case .backspace: press(51)
+                case .text(let t): for ch in t { press(0, String(ch)) }
+                }
+                usleep(250_000)
+            }
+        }
+    }
+    #endif
+
     func stopWatching() {
         // After the engine has cleared the armed step (it calls this first).
         DispatchQueue.main.async { [weak self] in self?.refreshEscape() }
-        dialogTimer?.invalidate()
-        dialogTimer = nil
-        dialogWatch = nil
         if let stepMonitor { NSEvent.removeMonitor(stepMonitor) }
         stepMonitor = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
-        keyLookWork?.cancel()
         stepTimer?.invalidate()
         stepTimer = nil
-    }
-
-    /// Compares the area around the step now with when it was armed.
-    func stepMoved(_ step: Walkthrough.Step) async -> Bool? {
-        guard let shots = try? await Capture.takeAll() else { return nil }
-        if let old = stepLook, let shot = shots.first(where: { Capture.displayID($0.screen) == old.display }),
-           let now = Self.crop(shot, around: step.center), !Self.differs(old.image, now) {
-            return false
-        }
-        return true
     }
 
     func watchForActing(_ acted: @escaping () -> Void) {

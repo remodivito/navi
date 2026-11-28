@@ -36,6 +36,10 @@ public enum AuditChecksTutor {
               && !Tutor.asksToType("This type of layer has no attributes.") && !Tutor.asksToType("Pick a type of chart from the list."))
         check("typing step: told not to type isn't typing", !Tutor.asksToType("Don't type anything yet: click Save.")
               && !Tutor.asksToType("Press the Enter key to confirm."))
+        check("typing step: typing that ends with Enter is still typing", Tutor.asksToType("Type :Tutor and press Enter in the nvim window.")
+              && !Tutor.asksToType("Now press Enter.") && !Tutor.asksToType("Hit Return to run it."))
+        check("typing step: keep typing, and pressing Escape, are their move in the app", Tutor.asksToType("You've got \"he\" so far, so keep typing the rest of your line.")
+              && Tutor.asksToType("When you're done, press the Escape key to leave Insert mode.") && !Tutor.asksToType("Typing is how you'll learn it."))
 
         // What a scroll is scrolling to: an apostrophe in the sentence isn't a quote.
         check("scroll target: apostrophes aren't quotes", Tutor.scrollTarget("Scroll down until you see the Camera's settings, where it's set.") == "Camera"
@@ -70,8 +74,21 @@ public enum AuditChecksTutor {
             d.flags(keyCode: 61, mods: [], at: t0.addingTimeInterval(6.1))
             check("tap: a key pressed while it's down means a shortcut", fired == 1)
         }
+        // A turn written to a process whose pipe has gone fails softly instead of crashing the
+        // app (2026-11-05: the spare swapped in had stopped, and writeData: raised).
+        do {
+            let gone = FileHandle(fileDescriptor: -1, closeOnDealloc: false)   // no file behind it at all
+            let live = Pipe()
+            check("claude process: a turn to a gone pipe is refused, not a crash",
+                  !CLIBackend.deliver(Data("{}\n".utf8), to: gone) && CLIBackend.deliver(Data("{}\n".utf8), to: live.fileHandleForWriting))
+        }
         check("conversation: a recap of nothing is just the preamble", Conversation.recap([], lesson: false).hasPrefix("Earlier in this conversation")
               && Conversation.recap([], lesson: true).hasPrefix("Earlier in this conversation"))
+        let blank = Conversation.Exchange(said: "how do I find P?", reply: "[WRITE:250,600:{demand: 120 − 3P} = {supply: 20 + 2P}]\n"
+            + "[TRY:gap] [WRITE:250,650:100 = ___P] What goes in the blank?", at: Date(), asked: "how do I find P?")
+        let recap = Conversation.recap([blank], lesson: false)
+        check("conversation: the recap keeps the working it wrote, blank and all, in plain text",
+              recap.contains("(wrote \"120 − 3P = 20 + 2P\")") && recap.contains("(wrote \"100 = ___P\") What goes in the blank?"))
     }
 
     /// Engine flows on the fake shell.
@@ -80,11 +97,10 @@ public enum AuditChecksTutor {
         func lessonSetUp(_ replies: [String]) -> (Tutor.Engine, FakeShell) {
             let fake = FakeShell(screens: 1)
             let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui,
-                                 screens: fake.screens, voice: nil)
+                                 screens: fake.screens)
             e.wait = { _ in }
             e.host = fake.host
-            e.watch = fake.watch
-            e.pauseCard = fake.pause
+            e.lessonWatch = fake.watch
             e.topicPill = fake.pill
             e.frontApp = { fake.ui.app }
             e.actions = fake.errands

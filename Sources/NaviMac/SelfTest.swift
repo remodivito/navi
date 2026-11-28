@@ -23,20 +23,13 @@ enum SelfTest {
         if case .failure? = CLIBackend.result(from: authFail) { check("cli error surfaced", true) } else { check("cli error surfaced", false) }
         check("non-result lines ignored", CLIBackend.result(from: ["type": "system"]) == nil)
 
-        let look = CGImage.gray(16, 16) { x, y in (x + y) % 2 == 0 ? 200 : 40 }
-        let same = CGImage.gray(16, 16) { x, y in (x + y) % 2 == 0 ? 203 : 42 }
-        let moved = CGImage.gray(16, 16) { x, _ in x < 8 ? 230 : 10 }
-        check("a step that didn't move under a scroll is kept", !AppController.differs(look, same) && AppController.differs(look, moved))
-
-        // Speech
-        check("speakable drops markdown and links", Narrator.speakable("See **this** at https://x.com/a — now") == "See this at the link, now")
-        check("a voice is available", Narrator.voice() != nil)
-        check("Kokoro word times pair one to one", KokoroVoice.wordTimes(text: "Click Export now.", starts: [0, 0.3, 0.8]).map(\.1) == [0, 0.3, 0.8])
-        let spread = KokoroVoice.wordTimes(text: "Add 25 apples", starts: [0, 0.2, 0.5, 0.9])
-        check("Kokoro word times spread when counts differ", spread.map(\.0) == ["Add", "25", "apples"] && spread.map(\.1) == [0, 0.2, 0.5])
-        let tail = KokoroVoice.trimmingTrailingSilence([0.5] + Array(repeating: 0, count: 24_000))
-        check("Kokoro trims trailing silence to 80 ms", tail.count == 1 + 1_920)
-        check("Kokoro voice ids are prefixed", { Settings.shared.voiceID.isEmpty || Settings.shared.voiceID.hasPrefix("kokoro:") || Narrator.voice() != nil }())
+        // A look at a screenshot keeps its rows top down, so the watch's patch lands where the step is.
+        let split = CGImage.gray(32, 32) { _, y in y < 16 ? 200 : 40 }
+        let look = Capture.look(of: split, longEdge: 16, frame: CGRect(x: 0, y: 0, width: 320, height: 320))
+        check("a look reads top down and scales to the long edge",
+              look?.width == 16 && look?.height == 16 && look.map { $0.grey[0] > 150 && $0.grey[255] < 90 } == true)
+        let top = Tutor.Watch.thumb(look!, in: CGRect(x: 0, y: 160, width: 320, height: 160))!
+        check("a patch's rows map from global points (origin bottom-left)", top.allSatisfy { $0 > 150 })
 
         let img = Prompt.image(Data([0xFF, 0xD8]))
         var history: [[String: Any]] = []
@@ -49,34 +42,6 @@ enum SelfTest {
         check("API history keeps the last exchanges", pruned.count == APIBackend.keepExchanges * 2 && pruned.first?["role"] as? String == "user")
         check("API history drops old screenshots", prunedImages.isEmpty)
         check("API history keeps old text", ((pruned.last?["content"] as? [[String: Any]])?.first?["text"] as? String) == "a5")
-
-        // Fn key: hold to talk, combos cancel
-        do {
-            let k = FnKey()
-            k.holdTalks = true
-            var log: [String] = []
-            k.onPress = { log.append("press") }; k.onRelease = { log.append("release") }; k.onCancel = { log.append("cancel") }
-            k.flags(.function); k.flags([])
-            check("fn alone: press then release", log == ["press", "release"])
-            log = []
-            k.flags(.function); k.otherKey(); k.flags([])
-            check("fn with another key: cancelled, no release", log == ["press", "cancel"])
-            log = []
-            k.flags([.function, .shift]); k.flags([])
-            check("fn with shift is someone else's shortcut", log.isEmpty)
-            log = []
-            k.flags(.function); k.flags([.function, .command]); k.flags([])
-            check("adding a modifier mid-hold cancels", log == ["press", "cancel"])
-
-            // Tap to type (hold is left to other apps, like Wispr Flow)
-            let t = FnKey()
-            var taps = 0, presses = 0
-            t.onTap = { taps += 1 }; t.onPress = { presses += 1 }
-            t.flags(.function); t.flags([])
-            check("a quick Fn tap opens typing, and holding doesn't talk", taps == 1 && presses == 0)
-            t.flags(.function); t.otherKey(); t.flags([])
-            check("Fn+key is not a tap", taps == 1)
-        }
 
         // Tap to type: one key alone, or a double tap
         do {
@@ -111,30 +76,32 @@ enum SelfTest {
             check("off is off", n == 2)
         }
 
-        // Tidy transcripts
-        check("transcript: fillers and stray marks go", Voice.tidy("I've never done this before. How do I? #um start my first project.") == "I've never done this before. How do I start my first project.")
-        check("transcript: um, uh and a leading comma go", Voice.tidy("um, where is the uh export button") == "Where is the export button")
-        check("transcript: real questions stay", Voice.tidy("Where is it? And how do I use it?") == "Where is it? And how do I use it?")
-        check("transcript: words containing um stay", Voice.tidy("summarise the umbrella column") == "Summarise the umbrella column")
-
         // Formulas transforming in place (measured in a Mac font)
         let font = NSFont.systemFont(ofSize: 20)
         check("terms split with their powers", Formula.tokens("a² + b² = c²", font: font).map(\.text) == ["a²", "+", "b²", "=", "c²"])
 
         // Colour binding (explanations)
-        var q = Tutor.Quantities(on: true)
+        let q = Tutor.Quantities(names: ["a", "b"])
         let ca = q.colour(for: .shape(.line, [.zero, CGPoint(x: 1, y: 1)], label: "leg a", screen: 0))
         let cb = q.colour(for: .shape(.line, [.zero, CGPoint(x: 1, y: 1)], label: "b", screen: 0))
-        check("each labelled thing gets the next colour", ca == Tutor.Quantities.palette[0].dark && cb == Tutor.Quantities.palette[1].dark)
+        check("each declared thing gets the next colour", ca == Tutor.Quantities.palette[0].dark && cb == Tutor.Quantities.palette[1].dark)
         check("light pages get the deeper version", q.colour(for: .point(.zero, label: "b", screen: 0), lightPage: true) == Tutor.Quantities.palette[1].light)
         check("a name keeps its colour", q.colour(for: .point(.zero, label: "Leg a", screen: 0)) == ca)
         check("single letters are bound", q.letters(lightPage: false)["a"] == ca && q.letters(lightPage: true)["b"] == Tutor.Quantities.palette[1].light)
-        check("pointing answers stay ink", { var p = Tutor.Quantities(on: false); return p.colour(for: .point(.zero, label: "a", screen: 0)) == nil }())
+        check("pointing answers stay ink", Tutor.Quantities().colour(for: .point(.zero, label: "a", screen: 0)) == nil
+              && Tutor.Quantities(names: ["save"]).colour(for: .point(.zero, label: "save", screen: 0)) == nil)
         let f = OverlayView.bound("a² + ab = c", font: .systemFont(ofSize: 12), base: OverlayView.ink, letters: q.letters(lightPage: false).mapValues(Look.colour))
         check("formula letters take their colour, words don't",
               f.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == ca.map(Look.colour)
               && f.attribute(.foregroundColor, at: 5, effectiveRange: nil) as? NSColor == OverlayView.ink)
 
+        let span = OverlayView.Span(Shell.InkSpan(location: 0, length: 8, colour: Tutor.Quantities.palette[0].dark))
+        let parted = OverlayView.bound("120 − 3P = 20", font: .systemFont(ofSize: 12), base: OverlayView.ink, letters: [:], spans: [span])
+        let term = OverlayView.bound("3P", font: .systemFont(ofSize: 12), base: OverlayView.ink, letters: [:], spans: [span], at: 6)
+        check("a named part of the working takes its colour, the rest stays ink",
+              parted.attribute(.foregroundColor, at: 6, effectiveRange: nil) as? NSColor == span.colour
+              && parted.attribute(.foregroundColor, at: 11, effectiveRange: nil) as? NSColor == OverlayView.ink
+              && term.attribute(.foregroundColor, at: 1, effectiveRange: nil) as? NSColor == span.colour)
         check("a masked key keeps only its ends", Keychain.masked("sk-ant-api03-abcdefghijklmnop1234") == "sk-ant-…1234")
 
         // The Mac's look reads the shared design tokens

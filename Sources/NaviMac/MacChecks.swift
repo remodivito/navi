@@ -5,12 +5,40 @@ import AppKit
 enum MacChecks {
     static func run(_ check: (String, Bool) -> Void) {
         let t = Tokens.shared
+        // Labels drawn by the overlay itself keep off their marks (QGIS's EPSG button and a CRS row).
+        let overlay = OverlayView(frame: NSRect(x: 0, y: 0, width: 1280, height: 828))
+        overlay.drawTarget(CGPoint(x: 1260, y: 20), radius: 16, label: "EPSG button", snapped: nil, delay: 0)
+        let ring = CGRect(x: 1260 - 16, y: 20 - 16, width: 32, height: 32)
+        check("a target's label by the bottom-right corner keeps off the ring",
+              overlay.labelRects.count == 1 && overlay.labelRects.allSatisfy { !$0.intersects(ring.insetBy(dx: -8, dy: -8)) && overlay.bounds.contains($0) })
+        let crsRow = CGRect(x: 267, y: 722, width: 309, height: 22)
+        overlay.drawHighlight(crsRow, label: "filter", sketchy: false, delay: 0)
+        check("a thin highlight's label sits outside the box, clear of the other label",
+              overlay.labelRects.count == 2 && !overlay.labelRects[1].intersects(crsRow.insetBy(dx: -6, dy: -6))
+              && !overlay.labelRects[1].intersects(overlay.labelRects[0]))
+        overlay.clear()
+        // Menu shortcuts as Accessibility gives them (QGIS's Refresh is F5 with no ⌘, Hide Others ⌥⌘H).
+        check("menu keys: a menu item's shortcut is read as the Mac shows it",
+              AX.chord(char: "", virtualKey: 96, modifiers: 8)?.description == "F5"
+              && AX.chord(char: "H", virtualKey: nil, modifiers: 2)?.description == "⌥⌘H"
+              && AX.chord(char: "\t", virtualKey: 48, modifiers: 1)?.description == "⇧⌘Tab"
+              && AX.chord(char: "\u{F706}", virtualKey: 99, modifiers: 8)?.description == "F3"
+              && AX.chord(char: nil, virtualKey: nil, modifiers: 0) == nil)
         check("errands: installers, scripts and downloaded apps are only shown, never opened",
               MacErrands.mustNotOpen(URL(fileURLWithPath: "/Users/x/Downloads/Setup.pkg"))
               && MacErrands.mustNotOpen(URL(fileURLWithPath: "/Users/x/Downloads/Tool.app"))
               && MacErrands.mustNotOpen(URL(fileURLWithPath: "/Users/x/Downloads/run.command"))
               && !MacErrands.mustNotOpen(URL(fileURLWithPath: "/Applications/Safari.app"))
               && !MacErrands.mustNotOpen(URL(fileURLWithPath: "/Users/x/Downloads/model.xml")))
+        // A stalled capture gives up at its deadline; a quick one answers as before.
+        let done = DispatchSemaphore(value: 0)
+        var quick = false, gaveUp = false
+        Task.detached {
+            quick = (try? await Capture.bounded(1, "a check") { 7 }) == 7
+            gaveUp = (try? await Capture.bounded(0.2, "a check") { try await Task.sleep(nanoseconds: 3_000_000_000); return 7 }) == nil
+            done.signal()
+        }
+        check("capture: a stalled screen capture gives up at its deadline", done.wait(timeout: .now() + 2) == .success && quick && gaveUp)
         if let report = CrashReports.reports().first {
             check("crash reports: a report sums up as what crashed, then Navi's frames", CrashReports.summary(of: report).hasPrefix("Navi "))
         }
@@ -78,11 +106,9 @@ enum MacChecks {
               MacErrands.couldNotKeep(.note, MacErrands.notesDenied).hasPrefix("COULDN'T SAVE TO NOTES · ALLOW NAVI")
               && MacErrands.couldNotKeep(.remind, "x") == "COULDN'T SET THE REMINDER · X")
         check("decision 11: the type bar stays up when they switch apps", !PromptPanel().hidesOnDeactivate)
-        check("decision 9: a single Esc is the app's while a step waits there, Navi's on its own panels",
-              AppController.lessonKeepsEsc(waiting: true, paused: false, barOpen: false)
-              && !AppController.lessonKeepsEsc(waiting: true, paused: false, barOpen: true)
-              && !AppController.lessonKeepsEsc(waiting: false, paused: true, barOpen: false)
-              && !AppController.lessonKeepsEsc(waiting: false, paused: false, barOpen: false))
+        check("decision 9: Esc in the user's app is always theirs, in a lesson or not (Neovim, 2026-11-05)",
+              !AppController.grabsEscape(wanted: true, trusted: true) && AppController.grabsEscape(wanted: true, trusted: false)
+              && !AppController.grabsEscape(wanted: false, trusted: false))
         check("Look's lines and motion come from the tokens", Look.Line.mark == CGFloat(t.line.mark) && Look.Line.targetDash == [10, 7]
               && Look.Motion.base == t.motion.base && Look.fillAlpha == CGFloat(t.line.fillAlpha))
         func same(_ a: NSColor, _ r: Double, _ g: Double, _ b: Double, _ al: Double) -> Bool {
@@ -118,12 +144,164 @@ enum MacChecks {
         let before = p.canBecomeKey
         p.ignoresMouseEvents = false
         check("the caption only takes the keys while an answer is being typed", !before && p.canBecomeKey)
+        // Mark mode: every start draws on fresh layers that take the mouse; finished ones let it through.
+        let marking = MarkMode()
+        marking.begin()
+        let firstLayers = marking.layers
+        let took = !firstLayers.isEmpty && firstLayers.allSatisfy { !$0.ignoresMouseEvents }
+        marking.finish()
+        let letThrough = firstLayers.allSatisfy { $0.ignoresMouseEvents }
+        marking.begin()
+        check("mark mode: each start gets fresh layers that take the mouse",
+              took && letThrough && marking.layers.count == firstLayers.count
+              && zip(firstLayers, marking.layers).allSatisfy { $0 !== $1 && !$1.ignoresMouseEvents }
+              && firstLayers.allSatisfy { !$0.isVisible })
+        marking.clear()
+        // The Esc rule (2026-11-18): Esc puts away what they opened, drawing included; Done keeps the marks.
+        var doneCalls = 0, drew: [Bool] = []
+        marking.onDone = { doneCalls += 1 }
+        marking.onDrawing = { drew.append($0) }
+        marking.begin(); marking.finish()
+        let keptAndAsked = doneCalls == 1 && drew == [true, false]
+        marking.begin(); marking.cancel()
+        check("Esc rule: Done drawing goes back to the question; Esc while drawing ends it without one",
+              keptAndAsked && doneCalls == 1 && !marking.isDrawing && marking.marks.isEmpty && drew == [true, false, true, false]
+              && marking.layers.allSatisfy { !$0.isVisible })
+        var handed = 0
+        marking.onCancel = { handed += 1 }
+        marking.begin(); marking.cancel()
+        check("Esc rule: Esc while drawing is handed to whoever opened the bar, to close that too", handed == 1 && marking.isDrawing)
+        marking.clear()
+        let bar = PromptPanel()
+        var barCancels = 0, keysLeft = 0
+        bar.onCancel = { barCancels += 1 }
+        bar.onLostKeys = { keysLeft += 1 }
+        bar.closeButton.performClick(nil)
+        bar.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        check("Esc rule: the bar's × closes it as Esc does, and the bar says when the keys leave it",
+              barCancels == 1 && !bar.isVisible && keysLeft == 1)
+        bar.setDrawing(true)
+        let whileDrawing = bar.markButton.attributedTitle.string
+        bar.setDrawing(false)
+        check("Esc rule: the Mark button reads Done while they draw", whileDrawing == " Done" && bar.markButton.attributedTitle.string == " Mark")
+        bar.field.stringValue = "  "
+        let blank = bar.isEmpty
+        bar.field.stringValue = "why"
+        check("Esc rule: an empty bar goes when the keys leave it; a question, marks or drawing keep it (decision 11)",
+              blank && !bar.isEmpty
+              && AppController.barClosesOnLeaving(empty: true, drawing: false, naviHasKeys: false)
+              && !AppController.barClosesOnLeaving(empty: false, drawing: false, naviHasKeys: false)
+              && !AppController.barClosesOnLeaving(empty: true, drawing: true, naviHasKeys: false)
+              && !AppController.barClosesOnLeaving(empty: true, drawing: false, naviHasKeys: true))
+        // The calm pane (2026-11-19): it settles on empty space, keeps one width and one place.
+        do {
+            // A dark screen with a block of light text top left, as an editor has.
+            let screen = NSRect(x: 0, y: 0, width: 800, height: 600)
+            let ctx = CGContext(data: nil, width: 800, height: 600, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(NSColor(white: 0.08, alpha: 1).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 600))
+            ctx.setFillColor(NSColor(white: 0.9, alpha: 1).cgColor)
+            for line in 0..<12 { for word in 0..<8 { ctx.fill(CGRect(x: 10 + word * 44, y: 580 - line * 16, width: 3, height: 9)); ctx.fill(CGRect(x: 18 + word * 44, y: 580 - line * 16, width: 20, height: 2)) } }
+            let text = NSRect(x: 0, y: 400, width: 360, height: 200), empty = NSRect(x: 420, y: 100, width: 300, height: 200)
+            let map = ctx.makeImage().flatMap { InkMap(image: $0, frame: screen) }
+            check("Ink map: a block of text reads as busy, bare screen as empty, and off the screen counts as empty",
+                  (map?.busy(in: text) ?? 0) > 0.25 && map?.busy(in: empty) == 0 && map?.busy(in: NSRect(x: 900, y: 0, width: 100, height: 100)) == 0)
+            check("Calm pane: it stays put for something shown within reach, and moves for something far off",
+                  Caption.staysPut(pane: NSRect(x: 100, y: 100, width: 320, height: 90), next: NSPoint(x: 600, y: 300))
+                  && Caption.staysPut(pane: NSRect(x: 100, y: 100, width: 320, height: 90), next: nil)
+                  && !Caption.staysPut(pane: NSRect(x: 100, y: 100, width: 320, height: 90), next: NSPoint(x: 1300, y: 800)))
+            let cut = Caption.oneLine("The server sends back errors, warnings and completions, and Neovim shows them inline.", width: 200, font: Caption.priorFont)
+            check("Calm pane: the sentence before is cut at a word to one line; a short one is left whole",
+                  cut.hasSuffix("…") && cut.count < 60 && ("The server sends back errors, warnings" as String).hasPrefix(String(cut.dropLast()).trimmingCharacters(in: .whitespaces))
+                  && Caption.oneLine("Run it.", width: 200, font: Caption.priorFont) == "Run it.")
+            if let main = NSScreen.main, let map {
+                // The same block of text, wherever the main screen is: asked from the middle of it.
+                let f = main.visibleFrame, block = NSRect(x: f.minX + 40, y: f.midY - 60, width: 360, height: 200)
+                let wasUnseen = Caption.unseen
+                Caption.unseen = true
+                let calm = Caption()
+                calm.ink = { r in map.busy(in: r.offsetBy(dx: -block.minX, dy: -block.maxY + 600)) }
+                let at = NSPoint(x: block.minX + 120, y: block.midY)
+                calm.read("Each run is saved under its own name, so the second doesn't overwrite the first.", named: [], at: at, near: at, wordsPerSecond: 40)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+                let first = calm.paneFrame ?? .zero
+                calm.read("Run it.", named: [], at: at, near: NSPoint(x: at.x + 60, y: at.y - 30), wordsPerSecond: 40)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+                let second = calm.paneFrame ?? .zero
+                calm.hide()
+                Caption.unseen = wasUnseen
+                check("Calm pane: asked from the middle of a block of text, the words settle off it",
+                      first.width > 100 && map.busy(in: first.offsetBy(dx: -block.minX, dy: -block.maxY + 600)) < 0.02)
+                check("Calm pane: a short sentence after a long one keeps the pane's width and its place",
+                      abs(second.width - first.width) < 1 && abs(second.minX - first.minX) < 1 && abs(second.maxY - first.maxY) < 1)
+            }
+        }
+        // An answer's reading time never takes it away while they're typing under it (2026-11-19).
+        check("Reply line: an answer whose time is up stays while words are typed under it or the line has the keys",
+              !AppController.clearsWhenTimeIsUp(lineOpen: true, typed: true, hasKeys: true)
+              && !AppController.clearsWhenTimeIsUp(lineOpen: true, typed: true, hasKeys: false)
+              && !AppController.clearsWhenTimeIsUp(lineOpen: true, typed: false, hasKeys: true))
+        check("Reply line: with no line open, or an empty one they've left, the answer goes when its time is up",
+              AppController.clearsWhenTimeIsUp(lineOpen: false, typed: false, hasKeys: false)
+              && AppController.clearsWhenTimeIsUp(lineOpen: true, typed: false, hasKeys: false))
+        check("Reply line: put away without a reply, the answer keeps what was left of its time, eight seconds at least",
+              AppController.holdAfterLine(left: 0) == 8 && AppController.holdAfterLine(left: 2) == 8 && AppController.holdAfterLine(left: 15) == 15)
+        let line = Caption()
+        line.read("Press Escape first, then type :w and press Enter.", named: [], at: NSPoint(x: 400, y: 400), wordsPerSecond: 40)
+        line.answerDone()
+        let emptyAtFirst = line.takeReply() && !line.lineTyped
+        line.lineText = "what does :w"
+        let typedNow = line.lineTyped
+        let keptOnSecondTap = line.takeReply() && line.lineText == "what does :w"
+        line.endAnswer()
+        let freshNextTime = line.takeReply() && line.lineText.isEmpty && !line.lineTyped
+        line.hide()
+        check("Reply line: the Navi key tapped again mid-reply keeps the words typed; a line opened afresh starts empty",
+              emptyAtFirst && typedNow && keptOnSecondTap && freshNextTime)
+        // A finished answer has a × (2026-11-18): it and its marks go now, the conversation stays.
+        let answer = Caption()
+        var closedAnswers = 0
+        answer.onClose = { closedAnswers += 1 }
+        answer.read("The Layers panel lists what is on the map.", named: [], at: NSPoint(x: 400, y: 400), wordsPerSecond: 40)
+        let whileArriving = answer.closeShowing
+        answer.answerDone(holdUntilStep: true)
+        let onHeldStep = answer.closeShowing
+        answer.answerDone()
+        let pane = answer.paneFrame ?? .zero, cross = answer.closeFrame
+        check("Answer ×: a finished answer gets one; words still arriving and a lesson step held for its click don't",
+              !whileArriving && !onHeldStep && answer.closeShowing && answer.canClose)
+        check("Answer ×: it sits inside the pane's top right corner", pane.contains(cross) && cross.maxX > pane.maxX - 26 && cross.maxY > pane.maxY - 26)
+        func press(_ type: NSEvent.EventType, _ at: NSPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                               eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        answer.closeButton.mouseDown(with: press(.leftMouseDown, NSPoint(x: 11, y: 11)))
+        answer.closeButton.mouseUp(with: press(.leftMouseUp, NSPoint(x: 80, y: 80)))
+        let draggedOff = closedAnswers
+        answer.closeButton.mouseDown(with: press(.leftMouseDown, NSPoint(x: 11, y: 11)))
+        answer.closeButton.mouseUp(with: press(.leftMouseUp, NSPoint(x: 12, y: 10)))
+        check("Answer ×: a click on it asks for the answer to be closed; a press dragged off it doesn't", draggedOff == 0 && closedAnswers == 1)
+        answer.takeReply()
+        let whileReplying = answer.closeShowing
+        answer.closeButton.mouseDown(with: press(.leftMouseDown, NSPoint(x: 11, y: 11)))
+        answer.closeButton.mouseUp(with: press(.leftMouseUp, NSPoint(x: 11, y: 11)))
+        answer.endAnswer()
+        let backAfterReply = answer.closeShowing
+        answer.hide()
+        check("Answer ×: it goes while a reply is typed under the words and comes back after; it goes with the answer",
+              !whileReplying && closedAnswers == 1 && backAfterReply && !answer.closeShowing && !answer.canClose)
+        let dockedCross = Caption.closeFrame(card: NSRect(x: 0, y: 0, width: 490, height: 120), docked: true, topInset: 46)
+        check("Answer ×: only a finished answer with nothing under it taking clicks; in the notch it sits under the menu bar",
+              Caption.closes(showing: true, finished: true, holding: false) && !Caption.closes(showing: true, finished: true, holding: true)
+              && !Caption.closes(showing: true, finished: false, holding: false) && !Caption.closes(showing: false, finished: true, holding: false)
+              && dockedCross.maxY < 120 - 46 + 4 && dockedCross.maxX <= 490 && dockedCross.minX > 490 - 26)
         // The Mac's classes are the shell protocols' Mac side (ShellMac.swift).
         let macShell: [Any.Type] = [MacScreens.self as any Shell.ScreenSource.Type, OverlayManager.self as any Shell.Overlay.Type,
                                     Buddy.self as any Shell.Companion.Type, Caption.self as any Shell.Caption.Type,
-                                    PauseCard.self as any Shell.PauseCard.Type, TopicPill.self as any Shell.TopicPill.Type,
+                                    TopicPill.self as any Shell.TopicPill.Type,
                                     MacUIReader.self as any Shell.UIReader.Type, TapTrigger.self as any Shell.Hotkey.Type]
-        check("the Mac provides every shell protocol", macShell.count == 8)
+        check("the Mac provides every shell protocol", macShell.count == 7)
         if let main = NSScreen.screens.first {
             check("a display id finds its screen again", Capture.screen(Capture.displayID(main)) == main)
         }

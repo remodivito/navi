@@ -113,14 +113,24 @@ public final class CLIBackend: ChatBackend {
             reset()
             if active?.process.isRunning != true { active = try spawn() }
         }
-        guard continuation == nil, let slot = active else { throw ClaudeCLIError.failed("a turn is already running") }
+        guard continuation == nil, var slot = active else { throw ClaudeCLIError.failed("a turn is already running") }
         lastUsed = Date()
-        slot.hasHistory = true
         staleTimer?.invalidate()
 
         let line: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         var data = try JSONSerialization.data(withJSONObject: line)
         data.append(0x0A)
+        // A process can look alive with its pipe already gone (it was exiting: the spare
+        // swapped in on 2026-11-05 in MuJoCo). The turn then goes to a fresh one.
+        if !Self.deliver(data, to: slot.stdin) {
+            Timing.log("the process had gone before the turn reached it: sending to a fresh one")
+            Self.kill(slot)
+            if active === slot { active = nil }
+            slot = try spawn()
+            active = slot
+            guard Self.deliver(data, to: slot.stdin) else { throw ClaudeCLIError.failed("couldn't reach claude") }
+        }
+        slot.hasHistory = true
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
@@ -133,7 +143,6 @@ public final class CLIBackend: ChatBackend {
                 self.firstTagAt = nil
                 self.lastStats = nil
                 Timing.log("turn sent; process warm for \(Timing.ms(slot.spawnedAt, self.turnAt))")
-                slot.stdin.write(data)
             }
         } onCancel: {
             // There's no clean mid-turn interrupt over stdin, so drop this
@@ -305,6 +314,12 @@ public final class CLIBackend: ChatBackend {
         spare = try? spawn()
     }
 
+    /// Writes a turn to a process's stdin; false if the pipe is gone. `write(_:)` raises an
+    /// Objective-C exception there, which nothing can catch, and the app crashed (2026-11-05).
+    static func deliver(_ data: Data, to handle: FileHandle) -> Bool {
+        do { try handle.write(contentsOf: data); return true } catch { return false }
+    }
+
     private static func kill(_ slot: Slot) {
         (slot.process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         (slot.process.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
@@ -370,6 +385,15 @@ public final class CLIBackend: ChatBackend {
                 Timing.log("first tag +\(Timing.ms(turnAt, now))")
             }
             onText?(streamed)
+        case "assistant":
+            // What a look was for and where (the pattern and folder, never what it found): a search
+            // across the whole home folder took 20 to 57 s, and the log couldn't say which (2026-11-19).
+            guard let message = obj["message"] as? [String: Any], let blocks = message["content"] as? [[String: Any]] else { return }
+            for b in blocks where (b["type"] as? String)?.hasSuffix("tool_use") == true {
+                let input = b["input"] as? [String: Any] ?? [:]
+                let what = ["pattern", "path", "file_path", "query"].compactMap { k in (input[k] as? String).map { "\(k) \($0.prefix(120))" } }
+                Timing.log("tool input: \(b["name"] as? String ?? "?") \(what.joined(separator: ", "))")
+            }
         case "system" where obj["subtype"] as? String == "thinking_tokens":
             // Claude Code's running estimate of the thinking so far (the thinking itself isn't shared).
             if let n = obj["estimated_tokens"] as? Int {

@@ -84,7 +84,7 @@ public final class Walkthrough {
     public func touch() { lastActivity = Date() }
 
     /// What to tell the model after something happened (a click on the
-    /// target, a hover, or the user speaking). `learn`: they took the step
+    /// target, a hover, or the user typing). `learn`: they took the step
     /// themselves, so the reply may keep what it showed as a skill.
     public func message(event: String, learn: Bool = false) -> String {
         var lines = ["We are partway through teaching a task.", "Goal: \(goal)"]
@@ -125,18 +125,28 @@ public final class Walkthrough {
     /// (a CGDirectDisplayID on the Mac); the shell maps it back to a screen.
     public struct Step {
         public let center: CGPoint
-        public let radius: CGFloat
+        public var radius: CGFloat
         public let label: String
         public let hover: Bool
         public let display: UInt32
         public let sentence: String
-        public let armedAt: Date
+        public var armedAt: Date
+        /// The move the step asks for, decided once when the step is made (from the tag, or
+        /// from the step's own sentence for the older TARGET form): everything that says or
+        /// judges the move reads this, never the reply's words again.
+        public enum Kind: String { case click, double, hover }
+        public var kind: Kind
         /// A practice question ([QUIZ]): nothing drawn, the click is graded.
         public var quiz = false
+        /// A menu item: the click has to land on the item itself, since its neighbours are
+        /// a row away, well inside any ring's reach.
+        public var area: CGRect?
 
-        public init(center: CGPoint, radius: CGFloat, label: String, hover: Bool, display: UInt32, sentence: String, armedAt: Date) {
+        public init(center: CGPoint, radius: CGFloat, label: String, hover: Bool, display: UInt32, sentence: String, armedAt: Date,
+                    kind: Kind? = nil) {
             (self.center, self.radius, self.label, self.hover, self.display, self.sentence, self.armedAt) =
                 (center, radius, label, hover, display, sentence, armedAt)
+            self.kind = kind ?? (hover ? .hover : .click)
         }
 
         /// The click radius: image radius × screen scale, clamped to 28…180 points.
@@ -151,9 +161,13 @@ public final class Walkthrough {
         /// The smallest area that counts as a hit, whatever the step's radius.
         public static let minReach: CGFloat = 44
 
+        /// What the ring covers on screen: its box, or the circle's square.
+        public var ring: CGRect { area ?? CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2) }
+
         public func judge(click p: CGPoint, now: Date = Date(), graceUntil: Date?) -> Click {
             if now.timeIntervalSince(armedAt) > Walkthrough.idleLimit { return .expired }
             if let g = graceUntil, now < g { return .ignore }
+            if let area { return area.insetBy(dx: -4, dy: -2).contains(p) ? .hit : .miss }
             // Small icons get a forgiving reach: Claude's aim can be a few dozen points off.
             return hypot(p.x - center.x, p.y - center.y) <= max(radius, Self.minReach) ? .hit : .miss
         }
@@ -169,7 +183,8 @@ public final class Walkthrough {
         public init() {}
 
         public mutating func sample(_ p: CGPoint, on step: Step) -> Bool {
-            if hypot(p.x - step.center.x, p.y - step.center.y) <= step.radius { rested += Self.interval } else { rested = 0 }
+            let on = step.area.map { $0.insetBy(dx: -4, dy: -2).contains(p) } ?? (hypot(p.x - step.center.x, p.y - step.center.y) <= step.radius)
+            if on { rested += Self.interval } else { rested = 0 }
             return rested >= Self.needed
         }
     }

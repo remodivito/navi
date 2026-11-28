@@ -16,8 +16,12 @@ public enum Formula {
         /// Left edge and width within the line, in points.
         public let x: CGFloat
         public let width: CGFloat
+        /// Where it starts in the line, in UTF-16 units.
+        public let location: Int
 
-        public init(text: String, x: CGFloat, width: CGFloat) { (self.text, self.x, self.width) = (text, x, width) }
+        public init(text: String, x: CGFloat, width: CGFloat, location: Int = 0) {
+            (self.text, self.x, self.width, self.location) = (text, x, width, location)
+        }
     }
 
     /// What happens to each term between two lines.
@@ -63,4 +67,34 @@ public enum Formula {
 
     /// How long a line takes to transform (design-tokens.json, motion.formula).
     public static var duration: TimeInterval { Tokens.shared.motion.formula.duration }
+
+    /// A part of a line of working that belongs to a named thing.
+    public struct Part: Equatable {
+        /// Where it is in the plain line, in UTF-16 units (as NSString counts).
+        public let location: Int
+        public let length: Int
+        /// The declared name, lowercased.
+        public let name: String
+
+        public init(location: Int, length: Int, name: String) { (self.location, self.length, self.name) = (location, length, name) }
+    }
+
+    /// A line of working with named parts ("{demand: 120 − 3P} = {supply: 20 + 2P}"):
+    /// the line as written ("120 − 3P = 20 + 2P") and where each part is in it.
+    public static func parts(_ text: String) -> (text: String, parts: [Part]) {
+        guard text.contains("{") else { return (text, []) }
+        let ns = text as NSString
+        var plain = "", parts: [Part] = [], last = 0
+        for m in partRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            plain += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            let body = ns.substring(with: m.range(at: 2))
+            let name = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces).lowercased()
+            parts.append(Part(location: (plain as NSString).length, length: (body as NSString).length, name: name))
+            plain += body
+            last = NSMaxRange(m.range)
+        }
+        plain += ns.substring(from: last)
+        return (plain, parts)
+    }
+    private static let partRegex = try! NSRegularExpression(pattern: #"\{\s*([\p{L}\p{N} ]{1,30}?)\s*:\s*([^{}]*?)\s*\}"#)
 }

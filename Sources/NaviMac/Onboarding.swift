@@ -1,7 +1,5 @@
 import AppKit
 import ScreenCaptureKit
-import AVFoundation
-import Speech
 
 /// First-run setup: how Navi connects to Claude (`ConnectionSection`), then
 /// one row per permission with its live status and a button that asks for it
@@ -28,18 +26,6 @@ final class OnboardingWindow: NSWindow {
                        Task { _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) }
                    },
                    pane: "Privacy_ScreenCapture"),
-        Permission(name: "Microphone", why: "to hear you while you hold the shortcut",
-                   granted: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
-                   ask: { AVCaptureDevice.requestAccess(for: .audio) { _ in } },
-                   pane: "Privacy_Microphone"),
-        Permission(name: "Speech Recognition", why: "to turn what you say into text, on your Mac",
-                   granted: { SFSpeechRecognizer.authorizationStatus() == .authorized },
-                   ask: {
-                       if Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") != nil {
-                           SFSpeechRecognizer.requestAuthorization { _ in }
-                       }
-                   },
-                   pane: "Privacy_SpeechRecognition"),
         Permission(name: "Accessibility", why: "to watch for clicks in lessons, read app context and type for you",
                    granted: { AX.trusted },
                    ask: { AX.requestTrust() },
@@ -55,7 +41,7 @@ final class OnboardingWindow: NSWindow {
     var onDone: (() -> Void)?
 
     /// One symbol per permission, shown beside its name.
-    private static let symbols = ["rectangle.dashed.badge.record", "mic", "waveform", "accessibility", "globe"]
+    private static let symbols = ["rectangle.dashed.badge.record", "accessibility", "globe"]
 
     init(hotkeyLabel: String) {
         let size = NSSize(width: 560, height: 700)
@@ -86,7 +72,7 @@ final class OnboardingWindow: NSWindow {
         heading.textColor = Look.warmWhite
         stack.addArrangedSubview(heading)
         stack.setCustomSpacing(8, after: heading)
-        let sub = NSTextField(wrappingLabelWithString: "Navi needs a way to reach Claude, and a few permissions to see your screen and hear you. Each Allow button asks macOS and opens the right page in System Settings.")
+        let sub = NSTextField(wrappingLabelWithString: "Navi needs a way to reach Claude, and a few permissions to see your screen and follow your clicks. Each Allow button asks macOS and opens the right page in System Settings.")
         sub.font = Look.ui(13)
         sub.textColor = Look.softText
         sub.preferredMaxLayoutWidth = 460
@@ -128,7 +114,7 @@ final class OnboardingWindow: NSWindow {
             buttons.append(button)
         }
 
-        let tryIt = NSTextField(wrappingLabelWithString: "Then tap \(hotkeyLabel) and ask \u{201C}where\u{2019}s the Apple menu?\u{201D} Press Esc to stop anything.")
+        let tryIt = NSTextField(wrappingLabelWithString: "Then tap \(hotkeyLabel) and ask \u{201C}where\u{2019}s the Apple menu?\u{201D} To stop it, tap \(hotkeyLabel) again and press Esc.")
         tryIt.font = Look.ui(12)
         tryIt.textColor = Look.softText
         tryIt.preferredMaxLayoutWidth = 460

@@ -118,11 +118,10 @@ public enum SkillChecks {
         func setUp(_ replies: [String]) -> (Tutor.Engine, FakeShell) {
             let fake = FakeShell(screens: 1)
             let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui,
-                                 screens: fake.screens, voice: nil)
+                                 screens: fake.screens)
             e.wait = { _ in }
             e.host = fake.host
-            e.watch = fake.watch
-            e.pauseCard = fake.pause
+            e.lessonWatch = fake.watch
             e.topicPill = fake.pill
             e.frontApp = { fake.ui.app }
             e.actions = fake.errands
@@ -149,12 +148,15 @@ public enum SkillChecks {
         await e.turn?.value
         check("skills: the look after a step they took keeps its fact, with the app's version",
               factLines(qgis()) == ["- Save the map as an image: Project > Import/Export > Export Map to Image (v3.34.2)"])
-        check("skills: a quiet kicker says what Navi learned", fake.log.contains("kicker NAVI LEARNED · SAVE THE MAP AS AN IMAGE"))
-        check("skills: the step's own kicker still follows", fake.caption.kicker == "YOUR MOVE · CLICK PNG")
+        // The reply names the next step, so YOUR MOVE is up from the moment it's named and the
+        // learned note never takes its place (2026-10-31 take: NAVI LEARNED sat over the Apply step).
+        check("skills: the learned note never replaces the step's move", !fake.log.contains("kicker NAVI LEARNED · SAVE THE MAP AS AN IMAGE")
+              && fake.caption.kicker == "YOUR MOVE · CLICK PNG")
         e.graceUntil = nil
         if let s = e.lesson?.armed { e.stepClicked(at: s.center) }
         await e.turn?.value
         check("skills: the next step adds to the same file", factLines(qgis()).count == 2)
+        check("skills: a quiet kicker says what Navi learned, when no step is showing", fake.log.contains("kicker NAVI LEARNED · PICK PNG"))
         let sent = e.extras(host: nil).first ?? ""
         check("skills: what it learned goes with the next question", sent.contains("Pick PNG: the Format list (v3.34.2)"))
         Skills.useScratch()

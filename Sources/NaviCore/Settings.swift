@@ -21,39 +21,19 @@ public final class Settings {
             "claudePath": "",
             "model": "sonnet",
             "effort": "medium",
-            "voice": true,
             "sketch": true,
             "snap": false,
-            "speak": false,
             "buddy": true,
             "naviAlways": false,
-            "fnKey": false,
             "fnTap": false,
             "typeTrigger": "rightOption",
             "followUpMinutes": 2.0,
-            "duck": true,
-            "handsFree": false,
-            "voiceID": "",
             "onboarded": false,
             "context": true,
             "readFiles": true,
             "showInRecordings": false,
+            "lookUpOnline": true,
         ])
-        // Text first (2026-10-22): Navi writes rather than speaks, and Fn doesn't
-        // talk, for now. Switch both off once for anyone who had them on.
-        if !d.bool(forKey: "textFirst") {
-            d.set(false, forKey: "speak")
-            d.set(false, forKey: "fnKey")
-            d.set(true, forKey: "textFirst")
-        }
-        // Voice switches were briefly in Settings and turning them on crashed the mic
-        // (2026-10-24): text-first again, voice off.
-        if !d.bool(forKey: "voiceOffAgain") {
-            d.set(false, forKey: "voice")
-            d.set(false, forKey: "speak")
-            d.set(false, forKey: "handsFree")
-            d.set(true, forKey: "voiceOffAgain")
-        }
         // Fn clashed with the Globe key: tapping right ⌥ replaces it (2026-10-22).
         if !d.bool(forKey: "tapTriggerMoved") {
             d.set(false, forKey: "fnTap")
@@ -95,32 +75,24 @@ public final class Settings {
     public var model: String { get { d.string(forKey: "model") ?? "" } set { d.set(newValue, forKey: "model") } }
     public var effort: String { get { d.string(forKey: "effort") ?? "medium" } set { d.set(newValue, forKey: "effort") } }
 
-    public var voice: Bool { get { d.bool(forKey: "voice") } set { d.set(newValue, forKey: "voice") } }
     public var sketch: Bool { get { d.bool(forKey: "sketch") } set { d.set(newValue, forKey: "sketch") } }
     public var snap: Bool { get { d.bool(forKey: "snap") } set { d.set(newValue, forKey: "snap") } }
     public var context: Bool { get { d.bool(forKey: "context") } set { d.set(newValue, forKey: "context") } }
-    /// Read answers aloud.
-    public var speak: Bool { get { d.bool(forKey: "speak") } set { d.set(newValue, forKey: "speak") } }
     /// The blue companion cursor that follows the pointer.
     public var buddy: Bool { get { d.bool(forKey: "buddy") } set { d.set(newValue, forKey: "buddy") } }
     /// Navi always beside the pointer, rather than appearing when needed.
     public var naviAlways: Bool { get { d.bool(forKey: "naviAlways") } set { d.set(newValue, forKey: "naviAlways") } }
-    /// Hold Fn (Globe) to talk, tap it to type, as well as the shortcut.
     /// The quick way to type to Navi (TapTrigger.Mode), as well as the shortcut.
     public var typeTrigger: String { get { d.string(forKey: "typeTrigger") ?? "rightOption" } set { d.set(newValue, forKey: "typeTrigger") } }
     /// Tap Fn to type (holding it is left to other apps, like Wispr Flow). Replaced by `typeTrigger`.
     public var fnTap: Bool { get { d.bool(forKey: "fnTap") } set { d.set(newValue, forKey: "fnTap") } }
     /// How long after an answer a question still counts as a follow-up.
     public var followUpMinutes: Double { get { d.double(forKey: "followUpMinutes") } set { d.set(newValue, forKey: "followUpMinutes") } }
-    public var fnKey: Bool { get { d.bool(forKey: "fnKey") } set { d.set(newValue, forKey: "fnKey") } }
-    /// Lower other audio while the user is talking.
-    public var duck: Bool { get { d.bool(forKey: "duck") } set { d.set(newValue, forKey: "duck") } }
-    /// After an answer, keep listening for a follow-up (headphones only).
-    public var handsFree: Bool { get { d.bool(forKey: "handsFree") } set { d.set(newValue, forKey: "handsFree") } }
-    /// AVSpeechSynthesisVoice identifier; "" picks the best installed English voice.
-    public var voiceID: String { get { d.string(forKey: "voiceID") ?? "" } set { d.set(newValue, forKey: "voiceID") } }
     public var onboarded: Bool { get { d.bool(forKey: "onboarded") } set { d.set(newValue, forKey: "onboarded") } }
     /// Claude may look, read-only, at installed apps, files and past conversations.
     public var readFiles: Bool { get { d.bool(forKey: "readFiles") } set { d.set(newValue, forKey: "readFiles") } }
     public var showInRecordings: Bool { get { d.bool(forKey: "showInRecordings") } set { d.set(newValue, forKey: "showInRecordings") } }
+    /// A sketch's photos and molecules are looked up online (Wikipedia, Wikimedia Commons,
+    /// PubChem) with the few words Claude chose; never the screen. Off: they stay drawn placeholders.
+    public var lookUpOnline: Bool { get { d.bool(forKey: "lookUpOnline") } set { d.set(newValue, forKey: "lookUpOnline") } }
 }

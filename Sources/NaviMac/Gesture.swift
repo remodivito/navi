@@ -57,7 +57,7 @@ final class GestureTracker {
         if gap < span * 0.35 && len > span * 1.8 {
             what = "circled the area centred at (\(Int(box.midX)), \(Int(box.midY))), about \(Int(box.width))×\(Int(box.height)) px"
         } else if len > span * 3 {
-            what = "scribbled over the area around (\(Int(box.midX)), \(Int(box.midY)))"
+            what = "went back and forth over the area around (\(Int(box.midX)), \(Int(box.midY)))"
         } else {
             what = "drew a line from (\(Int(first.x)), \(Int(first.y))) to (\(Int(last.x)), \(Int(last.y)))"
         }

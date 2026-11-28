@@ -67,10 +67,7 @@ final class TopicPill {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
         }
-        NSAnimationContext.runAnimationGroup { c in
-            c.duration = Look.Motion.base
-            panel.animator().alphaValue = 1
-        }
+        Fade.window(panel, to: 1, over: Look.Motion.base, name: "The topic pill")
     }
 
     func hide() {
@@ -78,13 +75,10 @@ final class TopicPill {
         fadingOut = true
         hideGen += 1
         let gen = hideGen
-        NSAnimationContext.runAnimationGroup({ c in
-            c.duration = Look.Motion.base
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        Fade.window(panel, to: 0, over: Look.Motion.base, name: "The topic pill") { [weak self] in
             guard let self, self.hideGen == gen else { return }
             self.fadingOut = false
             self.panel.orderOut(nil)
-        })
+        }
     }
 }

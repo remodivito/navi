@@ -4,7 +4,7 @@ import AppKit
 /// The polish reel: `Navi --gallery <out-dir>`.
 ///
 /// Covers the main display with a calm mock app and plays every state of
-/// Navi and its marks in order (resting, listening, thinking, pointing,
+/// Navi and its marks in order (resting, thinking, pointing,
 /// explaining into the notch, a lesson step, a hover step, an error), with
 /// canned replies. It records the display to `reel.mov` and saves a still
 /// at each key moment, so each round of polish is judged on the same footage.
@@ -54,16 +54,6 @@ final class Gallery {
             await self.wait(1)
             self.still("resting")
         }
-        await scene("Listening") {
-            self.app.testBuddy.set(.listening)
-            let words = "where do I change the export format".split(separator: " ")
-            for i in 1...words.count {
-                self.app.testCaption.show(words.prefix(i).joined(separator: " "), style: .listening, at: NSEvent.mouseLocation)
-                await self.wait(0.25)
-            }
-            await self.wait(0.6)
-            self.still("listening")
-        }
         await scene("Thinking") {
             self.app.testBuddy.set(.thinking)
             self.app.testCaption.show("Looking…", style: .status, at: NSEvent.mouseLocation)
@@ -73,22 +63,22 @@ final class Gallery {
             self.app.testCaption.hide()
             self.app.testBuddy.set(.idle)
         }
-        await scene("Pointing, spoken") {
+        await scene("Pointing") {
             guard let m = self.mock else { return }
-            self.ask("[POINT:\(self.px(self.mid(m.export))):Export:screen1] The Export button saves a copy in the format you pick.", voice: true)
+            self.ask("[POINT:\(self.px(self.mid(m.export))):Export:screen1] The Export button saves a copy in the format you pick.")
             await self.wait(2.6)
             self.still("pointing")
-            await self.waitUntil(10) { !self.app.testSpeaking }
-            await self.wait(1)
+            await self.wait(2)
         }
         await scene("Explaining, typed: builds up, then moves into the notch") {
             guard let m = self.mock else { return }
             let a = m.triangle[0], b = m.triangle[1], c = m.triangle[2]
             let reply = [
+                "[NAMES:right angle | c | a]",
                 "[SHAPE:polygon:\(self.px(a));\(self.px(b));\(self.px(c)):triangle:screen1] This is a right triangle, so Pythagoras applies.",
-                "[SHAPE:circle:\(self.px(b));\(self.px(NSPoint(x: b.x + 18, y: b.y))):right angle:screen1] The square corner is the right angle.",
-                "[SHAPE:arrow:\(self.px(NSPoint(x: c.x + 70, y: c.y - 10)));\(self.px(NSPoint(x: (a.x + c.x) / 2 + 12, y: (a.y + c.y) / 2 + 8))):hypotenuse c:screen1] The long side opposite it is the hypotenuse, c.",
-                "[SHAPE:line:\(self.px(NSPoint(x: a.x, y: a.y - 12)));\(self.px(NSPoint(x: b.x, y: b.y - 12))):leg a:screen1] The two shorter sides are the legs, a and b.",
+                "[SHAPE:circle:\(self.px(b));\(self.px(NSPoint(x: b.x + 18, y: b.y))):right angle:screen1] The square corner is the [=right angle]right angle.",
+                "[SHAPE:arrow:\(self.px(NSPoint(x: c.x + 70, y: c.y - 10)));\(self.px(NSPoint(x: (a.x + c.x) / 2 + 12, y: (a.y + c.y) / 2 + 8))):c:screen1] The long side opposite it is the hypotenuse, [=c]c.",
+                "[SHAPE:line:\(self.px(NSPoint(x: a.x, y: a.y - 12)));\(self.px(NSPoint(x: b.x, y: b.y - 12))):a:screen1] The two shorter sides are the legs, [=a]a and b.",
                 "[WRITE:\(self.px(NSPoint(x: b.x + 40, y: c.y - 6))):a² + b² = c²:screen1] Square both legs and add them.",
                 "[WRITE:\(self.px(NSPoint(x: b.x + 40, y: c.y - 6))):3² + 4² = c²:screen1] Here the legs are 3 and 4.",
                 "[WRITE:\(self.px(NSPoint(x: b.x + 40, y: c.y - 6))):9 + 16 = c²:screen1] Three squared is 9, four squared is 16.",
@@ -380,9 +370,9 @@ final class Gallery {
         mock = m
     }
 
-    private func ask(_ reply: String, voice: Bool = false, question: String = "gallery") {
+    private func ask(_ reply: String, question: String = "gallery") {
         app.fake = FakeBackend(reply: reply)
-        app.ask(question, byVoice: voice)
+        app.ask(question)
     }
 
     private func record(seconds: Int) {
@@ -480,11 +470,11 @@ enum PracticeCheck {
             let marks = TagParser.parse(reply).annotations
             func points(_ a: Annotation) -> [CGPoint] {
                 switch a {
-                case .point(let p, _, _), .target(let p, _, _, _), .hover(let p, _, _, _), .write(let p, _, _), .quiz(let p, _, _, _): return [p]
+                case .point(let p, _, _), .target(let p, _, _, _, _, _), .hover(let p, _, _, _, _), .write(let p, _, _), .quiz(let p, _, _, _): return [p]
                 case .shape(_, let ps, _, _): return ps
                 case .highlight(let r, _, _): return [r.origin, CGPoint(x: r.maxX, y: r.maxY)]
                 case .demo(let ps, _, _): return ps
-                case .open, .download: return []
+                case .open, .download, .sketch: return []
                 }
             }
             let inBounds = marks.allSatisfy { a in points(a).allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x <= size.width && $0.y <= size.height } }

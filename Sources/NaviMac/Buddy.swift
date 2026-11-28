@@ -3,14 +3,14 @@ import QuartzCore
 
 /// The companion, Navi (short for navigator): a small point of light that rests as a calm dot beside
 /// the pointer and opens into a soft four-ray spark when it has something to
-/// show: travelling, drawing or speaking. It glides to what it's showing and
+/// show: travelling, drawing or explaining. It glides to what it's showing and
 /// draws the marks itself, its tip leading. Its character is in the quality of
 /// its movement, not in tricks:
 /// - follows the mouse on a soft spring (response 0.25 s, damping 0.7), trailing a touch
 /// - travels on a gentle arc after a small wind-up, narrowing along its path like a quick
 ///   stroke, and settles without snapping
 /// - while drawing it travels each stroke at handwriting pace, tip first
-/// - its light rests low, brightens to listen, shimmers to think and lifts with each spoken word
+/// - its light rests low and shimmers to think
 /// - confidence shows in pace: after a correction it moves and draws a little more carefully
 /// - it lets go the moment the mouse moves on its way back, and Reduce Motion calms it
 /// It is click-through, and its frame timer runs only while something is moving.
@@ -25,7 +25,6 @@ final class Buddy {
     private let body = CALayer()           // rotated and stretched; holds the shape
     private let nib = CAShapeLayer()       // the dot / spark itself
     private var open: CGFloat = 0          // 0 = a dot, 1 = a spark; eases towards its target
-    private var lift: CGFloat = 0          // a brief opening on each spoken word
     private var monitors: [Any] = []
     private(set) var state = State.idle
 
@@ -354,16 +353,13 @@ final class Buddy {
         let base: CGFloat
         switch state {
         case .idle: base = 0
-        case .listening: base = 0.3
         case .thinking: base = 0.45
-        case .speaking: base = 0.55
         }
-        return min(1, base + lift)
+        return base
     }
 
     private func updateShape() {
         let target = openTarget
-        lift *= 0.9
         guard abs(open - target) > 0.002 else { return }
         open += (target - open) * 0.14
         CATransaction.begin()
@@ -372,7 +368,7 @@ final class Buddy {
         CATransaction.commit()
     }
 
-    private var shapeSettled: Bool { abs(open - openTarget) < 0.003 && lift < 0.01 }
+    private var shapeSettled: Bool { abs(open - openTarget) < 0.003 }
 
     private func step() {
         let dt: CGFloat = 1.0 / 60
@@ -479,9 +475,7 @@ final class Buddy {
         let (level, scale): (Float, CGFloat) = {
             switch s {
             case .idle: return (0.35, 0.55)   // quiet at rest
-            case .listening: return (0.95, 1.05)
             case .thinking: return (0.7, 0.95)
-            case .speaking: return (0.8, 1)
             }
         }()
         CATransaction.begin()
@@ -497,8 +491,6 @@ final class Buddy {
         case .thinking:
             // The light gathers and eases.
             halo.add(Self.pulse(from: 0.45, to: 0.9, duration: 0.9), forKey: "shimmer")
-        case .listening, .speaking:
-            break   // steady; `pulse()` lifts it with each spoken word
         }
     }
 
@@ -534,19 +526,6 @@ final class Buddy {
         CATransaction.setAnimationDuration(Look.Motion.gentle)
         halo.colors = [c.withAlphaComponent(0.46).cgColor, c.withAlphaComponent(0.15).cgColor, c.withAlphaComponent(0).cgColor]
         CATransaction.commit()
-    }
-
-    /// A soft lift of the light on each spoken word.
-    func pulse() {
-        guard state == .speaking, !Self.reduceMotion else { return }
-        lift = 0.3
-        startTick()
-        let p = CABasicAnimation(keyPath: "opacity")
-        p.fromValue = 1
-        p.toValue = 0.8
-        p.duration = 0.28
-        p.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        halo.add(p, forKey: "word")
     }
 
     // MARK: Drawing

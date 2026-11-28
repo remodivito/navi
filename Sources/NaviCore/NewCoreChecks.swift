@@ -7,6 +7,22 @@ import CoreGraphics   // CGPoint and CGRect; on Windows and Linux they come with
 /// pulled out of AppController, and the tap decision on neutral modifiers.
 enum NewCoreChecks {
     static func run(_ check: (String, Bool) -> Void) {
+        // The API route keeps a reply without its thinking: a kept thinking block is refused
+        // once the turns before it change, and they change on every later request.
+        let reply: [[String: Any]] = [
+            ["type": "thinking", "thinking": "", "signature": "sig"],
+            ["type": "server_tool_use", "id": "t1", "name": "web_search", "input": ["query": "q"]],
+            ["type": "web_search_tool_result", "tool_use_id": "t1", "content": [[String: Any]]()],
+            ["type": "redacted_thinking", "data": "x"],
+            ["type": "text", "text": "[RING:1,2,3,4:a] Here."],
+        ]
+        let keptReply = APIBackend.kept(reply).compactMap { $0["type"] as? String }
+        check("api: a kept reply has no thinking", keptReply == ["server_tool_use", "web_search_tool_result", "text"])
+        let resent = APIBackend.pruned([["role": "user", "content": [Prompt.text("q")]],
+                                        ["role": "assistant", "content": APIBackend.kept(reply)]])
+        let resentTypes = resent.flatMap { ($0["content"] as? [[String: Any]]) ?? [] }.compactMap { $0["type"] as? String }
+        check("api: a follow-up resends no thinking", !resentTypes.contains("thinking") && !resentTypes.contains("redacted_thinking"))
+
         // Shared files
         check("the shared folder is found", SharedFiles.folder != nil)
         let tokenData = SharedFiles.data("design-tokens.json")
@@ -27,7 +43,7 @@ enum NewCoreChecks {
               && ["Y", "q", "z", "c", "r"].allSatisfy { Owl.colours[Character($0)] != nil })
         check("a misshapen owl is refused", !Owl.Sprite(grid: ["B"], palette: [:], origin: [0, 0], canvas: [1, 1]).isValid)
         let grammar = SharedFiles.data("tags.md").map { String(decoding: $0, as: UTF8.self) } ?? ""
-        check("tags.md describes every tag", ["POINT", "SHAPE", "TARGET", "HOVER", "HIGHLIGHT", "WRITE", "QUIZ", "TYPE", "TRY", "TOPIC", "MOOD", "OUTLINE", "RESUME", "[@"]
+        check("tags.md describes every tag", ["POINT", "SHAPE", "STEP", "TARGET", "HOVER", "HIGHLIGHT", "WRITE", "QUIZ", "TYPE", "TRY", "TOPIC", "MOOD", "OUTLINE", "RESUME", "NAMES", "DONE", "[@", "[="]
               .allSatisfy { grammar.contains($0) })
 
         // The wait's status line
@@ -66,10 +82,17 @@ enum NewCoreChecks {
         check("after an answer: manual work waits for continue; nothing drawn finishes",
               Tutor.afterAnswer(hasStep: false, stepsLeft: 5, drew: true, said: "Drag it, then say Continue.") == .waitForContinue
               && Tutor.afterAnswer(hasStep: false, stepsLeft: 5, drew: false, said: "All done.") == .finish)
+        check("[DONE] ends a lesson even with a drawing, and isn't shown",
+              Tutor.afterAnswer(hasStep: false, stepsLeft: 5, drew: true, said: "That worked.", inLesson: true, done: true) == .finish
+              && Tutor.afterAnswer(hasStep: false, stepsLeft: 5, drew: true, said: "That worked.", inLesson: true) == .waitForContinue
+              && TagParser.done("[TOPIC:Cities] [DONE] [HIGHLIGHT:1,2,3,4:bigger] That worked.")
+              && !TagParser.done("That worked.")
+              && TagParser.beats("[DONE] [HIGHLIGHT:1,2,3,4:bigger] That worked.").first?.text == "That worked."
+              && !TagParser.parse("[DONE] That worked.").text.contains("DONE"))
+        check("a manual step asking for \"I did it\" waits",
+              Tutor.afterAnswer(hasStep: false, stepsLeft: 5, drew: true, said: "Drag it, then press I did it.") == .waitForContinue)
         check("three steps or more is a celebration", Tutor.celebrates(stepsTaken: 3) && !Tutor.celebrates(stepsTaken: 2))
-        check("answers hold long enough to read", Tutor.answerHold(words: 10, speaking: false) == 10
-              && Tutor.answerHold(words: 40, speaking: false) == 23 && abs(Tutor.answerHold(words: 40, speaking: true) - 11) < 1e-9)
-        check("a diagram lingers after the voice", Tutor.drawingsLinger(drawings: 3) == 4 && Tutor.drawingsLinger(drawings: 1) == 1.5)
+        check("answers hold long enough to read", Tutor.answerHold(words: 10) == 10 && Tutor.answerHold(words: 40) == 23)
         let began = Date()
         check("typed answers reveal at the reply's pace", Tutor.revealRate(chars: 10, since: began) == 6
               && abs(Tutor.revealRate(chars: 110, since: began, now: began.addingTimeInterval(2)) - 10) < 1e-9)
@@ -92,17 +115,41 @@ enum NewCoreChecks {
         check("coordinates clamp into the screenshot", Tutor.clamp(CGPoint(x: -4, y: 900), in: CGSize(width: 100, height: 800)) == CGPoint(x: 0, y: 800))
         check("a ring as wide as the screen is a box", Tutor.ringLooksLikeSize([CGPoint(x: 400, y: 300), CGPoint(x: 700, y: 500)], in: CGSize(width: 1200, height: 800))
               && !Tutor.ringLooksLikeSize([CGPoint(x: 400, y: 300), CGPoint(x: 440, y: 300)], in: CGSize(width: 1200, height: 800)))
+        check("a ring whose edge is written as a radius (\"560,623;70,0\") is that size, not 800 px across",
+              Tutor.ringRadiusEdge([CGPoint(x: 560, y: 623), CGPoint(x: 70, y: 0)], in: CGSize(width: 1440, height: 932)) == CGPoint(x: 630, y: 623)
+              && Tutor.ringRadiusEdge([CGPoint(x: 560, y: 623), CGPoint(x: 615, y: 650)], in: CGSize(width: 1440, height: 932)) == nil
+              && Tutor.ringRadiusEdge([CGPoint(x: 100, y: 100), CGPoint(x: 150, y: 100)], in: CGSize(width: 1440, height: 932)) == nil)
+        check("a last line that asks them something wants an answer",
+              Tutor.endsOnQuestion("Setting both to 1 would fix it. Why would that make them collide?")
+              && Tutor.endsOnQuestion("Which one is it?\" ") && !Tutor.endsOnQuestion("Why? Because the bits overlap."))
+        check("a remote desktop client is known by bundle ID or name, and an ordinary app isn't",
+              Tutor.isRemoteDesktop(bundleID: "com.moonlight-stream.Moonlight", name: nil)
+              && Tutor.isRemoteDesktop(bundleID: nil, name: "Screen Sharing")
+              && !Tutor.isRemoteDesktop(bundleID: "com.apple.Safari", name: "Safari")
+              && !Tutor.isRemoteDesktop(bundleID: nil, name: nil)
+              && Tutor.remoteDesktopNote(appName: "Moonlight").contains("Moonlight"))
         let shots = [(1, false), (2, true)]
         check("screen 0 is the cursor's, others by number", Tutor.shot(0, in: shots, index: \.0, hasCursor: \.1).0 == 2
               && Tutor.shot(1, in: shots, index: \.0, hasCursor: \.1).0 == 1 && Tutor.shot(7, in: shots, index: \.0, hasCursor: \.1).0 == 2)
         check("lesson events name the step", Tutor.stepEvent("Save", hovered: false, step: 2) == "the user clicked \"Save\" (step 2)."
               && Tutor.stepLog("Save", hovered: true, quiz: nil) == "Hovered over \"Save\"" && Tutor.quizEvent("c", right: true).contains("found it themselves"))
-        var binding = Tutor.ColourBinding(on: true, count: 4)
-        check("explanation colours go in order and stay", binding.index(for: .point(.zero, label: "leg a", screen: 0)) == 0
-              && binding.index(for: .point(.zero, label: "b", screen: 0)) == 1 && binding.index(for: .point(.zero, label: "Leg A", screen: 0)) == 0
-              && binding.index(for: .write(.zero, text: "a + b", screen: 0)) == nil && binding.letterIndex == ["a": 0, "b": 1])
-        var off = Tutor.ColourBinding(on: false, count: 4)
-        check("pointing answers stay ink (no colour index)", off.index(for: .point(.zero, label: "a", screen: 0)) == nil)
+        // Matching colours: the reply declares its things; two or more colour, in declared order.
+        let binding = Tutor.ColourBinding(names: ["a", "b", "c"], count: 4)
+        check("explanation colours follow the declared order", binding.index(for: .point(.zero, label: "b", screen: 0)) == 1
+              && binding.index(for: .point(.zero, label: "C", screen: 0)) == 2 && binding.index(for: .point(.zero, label: "a", screen: 0)) == 0
+              && binding.index(for: .write(.zero, text: "a + b", screen: 0)) == nil && binding.letterIndex == ["a": 0, "b": 1, "c": 2])
+        check("one named thing, or none, is ink", Tutor.ColourBinding(names: ["save"], count: 4).index(for: .point(.zero, label: "save", screen: 0)) == nil
+              && Tutor.ColourBinding(count: 4).index(for: .point(.zero, label: "a", screen: 0)) == nil)
+        check("an undeclared label is ink", binding.index(for: .point(.zero, label: "export", screen: 0)) == nil
+              && binding.index(for: .shape(.arrow, [.zero, CGPoint(x: 1, y: 1)], label: nil, screen: 0)) == nil)
+        check("\"side a\" is a; \"hypotenuse\" isn't c", binding.index(named: "side a") == 0 && binding.index(named: "Leg B") == 1
+              && binding.index(named: "hypotenuse") == nil && binding.index(named: "a b") == 1)
+        let five = Tutor.ColourBinding(names: ["p", "q", "r", "s", "t"], count: 4)
+        check("a fifth thing never reuses blue", five.index(named: "t") == nil && five.index(named: "s") == 3)
+        let step3 = Tutor.ColourBinding(names: ["layer", "buffer"], carried: ["buffer": 1, "field": 0], count: 4)
+        check("in a lesson a name keeps its colour; new ones take a free one", step3.index(named: "buffer") == 1 && step3.index(named: "layer") == 2)
+        check("in a lesson one name carried from before keeps its colour",
+              Tutor.ColourBinding(names: ["buffer"], carried: ["buffer": 1], count: 4).index(named: "buffer") == 1)
 
         // The prompt's turn, from encoded screens
         let jpeg = Data([0xFF, 0xD8])
@@ -164,7 +211,7 @@ enum NewCoreChecks {
         var lit = 0
         caption.onWordLit = { _ in lit += 1 }
         caption.read("Click Export to save it.", named: ["Export"], at: .zero, near: nil, wordsPerSecond: 6,
-                     colour: nil, practice: false, stay: false, pauses: [])
+                     colours: [:], practice: false, stay: false, pauses: [])
         check("a caption through the protocol reads a sentence and reports each word", lit == 5 && caption.isShowing)
         var answer: String?, help: Shell.AnswerHelp?
         caption.onAnswer = { answer = $0 }
@@ -181,5 +228,52 @@ enum NewCoreChecks {
         let screens: any Shell.ScreenSource = fake.screens
         check("screens report their frames, and none for a display that's gone",
               screens.frame(of: 2) == CGRect(x: 1440, y: 0, width: 1440, height: 900) && screens.frame(of: 3) == nil)
+
+        // Mark labels sit beside their mark, never on it (QGIS, 1280 × 828 points, bottom-left origin)
+        let qgis = CGRect(x: 0, y: 0, width: 1280, height: 828), pill = CGSize(width: 130, height: 25)
+        let corner = CGRect(x: 1260 - 16, y: 20 - 16, width: 32, height: 32).insetBy(dx: -8, dy: -8)
+        let cornerSides = LabelPlace.targetSides(pill, beside: corner, in: qgis)
+        let cornerLabel = LabelPlace.place(pill, beside: corner, in: qgis, prefer: cornerSides)
+        check("a target 20 points from the bottom-right corner gets its label above it or towards the middle, not on it",
+              cornerSides.first == .above && cornerSides.contains(.left)
+              && cornerLabel.map { !$0.intersects(corner) && qgis.contains($0) && ($0.minY >= corner.maxY || $0.maxX <= corner.minX) } == true)
+        let row = CGRect(x: 267, y: 828 - 95 - 11, width: 309, height: 22), rowMark = row.insetBy(dx: -8, dy: -8)
+        let rowLabel = LabelPlace.place(pill, beside: rowMark, in: qgis, prefer: [.above, .below])
+        check("a 22-point-tall highlight's label sits outside its box, not on the edge",
+              rowLabel.map { !$0.intersects(rowMark) && !$0.intersects(row) && ($0.minY >= rowMark.maxY || $0.maxY <= rowMark.minY) } == true)
+        let pane = CGRect(x: 200, y: rowMark.maxY, width: 500, height: 200)
+        check("a label goes the other way round the caption",
+              LabelPlace.place(pill, beside: rowMark, in: qgis, avoid: [pane], prefer: [.above, .below])
+                  .map { !$0.intersects(rowMark) && !$0.intersects(pane.insetBy(dx: -3, dy: -3)) } == true)
+        check("no side fits: no label, rather than one over the mark",
+              LabelPlace.place(pill, beside: qgis.insetBy(dx: 20, dy: 20), in: qgis, prefer: [.right]) == nil)
+        // A whole drop-down (the QGIS renderer list, 694 wide): the label goes along its top
+        // edge, at its left end, not 60 points past its right end on the map (2026-10-31 take).
+        let list = CGRect(x: 440, y: 828 - 118, width: 694, height: 26).insetBy(dx: -8, dy: -8)
+        let listSides = LabelPlace.targetSides(pill, beside: list, in: qgis)
+        let listLabel = LabelPlace.place(pill, beside: list, in: qgis, prefer: listSides)
+        check("a wide control's label sits along its top edge, at its left end, not beside its far end",
+              listSides == [.above, .below] && listLabel.map { $0.minX == list.minX && $0.minY >= list.maxY && !$0.intersects(list) } == true)
+
+        // A kept conversation comes back next launch within the day; by the next day it's gone
+        // (its topic over the ask bar read as a lesson still loaded, 2026-11-03).
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("navi-conv-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let iso = ISO8601DateFormatter()
+            func store(_ name: String, at: Date) -> URL {
+                let url = dir.appendingPathComponent(name)
+                let json = "{\"turns\":[{\"asked\":\"q\",\"said\":\"q\",\"reply\":\"[TOPIC:Size dots by value] r\",\"at\":\"\(iso.string(from: at))\"}],\"files\":[],\"offered\":[],\"topic\":\"Size dots by value\",\"started\":\"\(iso.string(from: at))\"}"
+                try? json.write(to: url, atomically: true, encoding: .utf8)
+                return url
+            }
+            let recent = Conversation(), stale = Conversation()
+            recent.store = store("recent.json", at: Date().addingTimeInterval(-3 * 3600))
+            stale.store = store("stale.json", at: Date().addingTimeInterval(-2 * 24 * 3600))
+            check("a conversation from earlier today comes back, with its topic", !recent.isEmpty && recent.topic == "Size dots by value")
+            check("a conversation from two days ago starts fresh, topic and file gone",
+                  stale.isEmpty && stale.topic == nil && !FileManager.default.fileExists(atPath: dir.appendingPathComponent("stale.json").path))
+            try? FileManager.default.removeItem(at: dir)
+        }
     }
 }

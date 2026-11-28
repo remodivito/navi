@@ -111,8 +111,15 @@ public final class History {
         index = (try? Data(contentsOf: indexURL)).flatMap(Self.readIndex) ?? []
         prune()
         sweepOrphans()
-        // Outside development, no screenshot is kept: any left from a dev build go at once.
-        if !Self.keepsScreenshots { Self.purgeScreenshots(in: self.folder) }
+    }
+
+    /// Outside development no screenshot is kept: any left from a dev build go when the app starts.
+    /// Only the app itself calls this, once, at launch. It is deliberately not part of `init`:
+    /// checks and debug tools open the History too, and one built without the `.dev-build` marker
+    /// (a fresh worktree's) once deleted every kept screenshot just by running. Returns how many went.
+    @discardableResult
+    public func clearLeftoverScreenshots() -> Int {
+        Self.keepsScreenshots ? 0 : Self.purgeScreenshots(in: folder)
     }
 
     /// Deletes transcripts and shot folders the index doesn't list. Expiry only

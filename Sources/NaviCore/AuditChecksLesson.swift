@@ -6,15 +6,6 @@ import CoreGraphics
 /// Checks added by the 2026-10-24 audit, one failing check per defect fixed.
 /// Kept apart from the older check files so parallel fixes don't collide.
 public enum AuditChecksLesson {
-    /// A pause card that keeps what it was asked to show.
-    final class CardRecorder: Shell.PauseCard {
-        var kicker: String?
-        var text: String?
-        var isShown = false
-        func show(kicker: String, text: String, on screen: ScreenID) { (self.kicker, self.text, isShown) = (kicker, text, true) }
-        func hide() { isShown = false }
-    }
-
     /// A host that keeps what it was told went wrong.
     final class HostRecorder: Shell.Host {
         var failures: [String] = []
@@ -24,9 +15,10 @@ public enum AuditChecksLesson {
         func clearScreen() {}
         func restSoon(after delay: TimeInterval) {}
         func refreshFrontApp() {}
-        func prepareTurn() -> Bool { false }
+        func prepareTurn() {}
         func answerShown(_ played: Tutor.Engine.Played, shots: [any Shell.Screenshot], anchor: CGPoint) {}
-        func turnFinished(_ played: Tutor.Engine.Played, speak: Bool, answerWanted: Bool, gen: Int) {}
+        func turnFinished(_ played: Tutor.Engine.Played, answerWanted: Bool, gen: Int) {}
+        func answerLeft(words: Int) {}
         func lessonEnded() {}
         func chooseFiles() {}
     }
@@ -46,11 +38,10 @@ public enum AuditChecksLesson {
         func lessonSetUp(_ replies: [String]) -> (Tutor.Engine, FakeShell) {
             let fake = FakeShell(screens: 1)
             let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui,
-                                 screens: fake.screens, voice: nil)
+                                 screens: fake.screens)
             e.wait = { _ in }
             e.host = fake.host
-            e.watch = fake.watch
-            e.pauseCard = fake.pause
+            e.lessonWatch = fake.watch
             e.topicPill = fake.pill
             e.frontApp = { fake.ui.app }
             e.actions = fake.errands
@@ -153,7 +144,7 @@ public enum AuditChecksLesson {
                                       screenshots: { shots }, context: { (nil, nil) }))
             await drain(e)
             check("errands: a question's follow-up look isn't a lesson step",
-                  fake.log.contains("open https://mujoco.org") && e.lesson == nil && !fake.pause.isShown)
+                  fake.log.contains("open https://mujoco.org") && e.lesson == nil && !fake.caption.waiting)
         }
 
         // The step limit: a reply that still gives a TARGET past the fifteenth step can't be
@@ -188,14 +179,14 @@ public enum AuditChecksLesson {
         do {
             let fake = FakeShell(screens: 1)
             let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui,
-                                 screens: fake.screens, voice: nil)
+                                 screens: fake.screens)
             e.wait = { _ in try? await Task.sleep(nanoseconds: 30_000_000) }
             struct Dropped: Error {}
             e.send = { _, _, onText in
                 onText("[POINT:100,100:a] One. [POINT:200,200:b] Two. [POINT:300,300:c] Three.")
                 throw Dropped()
             }
-            let played = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: false, kind: .lessonStep, speak: false)
+            let played = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: false, kind: .lessonStep)
             try? await Task.sleep(nanoseconds: 150_000_000)
             check("turn: a reply that breaks off stops its queued words", played == nil && said(fake).isEmpty)
         }
@@ -209,7 +200,7 @@ public enum AuditChecksLesson {
             if let s = e.lesson?.armed { e.stepClicked(at: s.center) }
             await e.turn?.value
             check("password: after the refusal the lesson waits on its card",
-                  e.lessonPaused && fake.pause.isShown && fake.log.contains("pause card: Paused · password"))
+                  e.lessonPaused && fake.caption.waiting && fake.log.contains("waiting: Paused · password"))
         }
 
         // A turn still being worked out (an errand's follow-up waiting for the page) is cancelled
@@ -257,28 +248,27 @@ public enum AuditChecksLesson {
         do {
             let fake = FakeShell(screens: 1)
             let e = Tutor.Engine(overlay: fake.overlay, light: fake.light, caption: fake.caption, ui: fake.ui,
-                                 screens: fake.screens, voice: nil)
+                                 screens: fake.screens)
             e.wait = { _ in }
             var reply = "[WRITE:600,300:a² + b² = c²] So a squared plus b squared is c squared."
             e.send = { _, _, onText in onText(reply); try? await Task.sleep(nanoseconds: 2_000_000); return reply }
-            _ = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: true, kind: .question("x"), speak: false)
+            _ = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: true, kind: .question("x"))
             fake.clearLog()
             reply = "[POINT:100,100:Export] Export is here."
-            _ = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: false, kind: .question("y"), speak: false)
+            _ = try? await e.playTurn([], shots: shots, anchor: .zero, gen: 0, explain: false, kind: .question("y"))
             check("turn: the light flies to an early-drawn first mark after a traced answer", fake.log.contains("fly 50,850"))
         }
 
         // Paused while the step's sentence is still being read (it was armed as its tag
-        // arrived): the card shows the instruction, not a blank.
+        // arrived): the wait shows the instruction, not a blank.
         do {
-            let (e, _) = lessonSetUp([])
-            let card = CardRecorder()
-            e.pauseCard = card
+            let (e, fake) = lessonSetUp([])
             let reply = "[TARGET:200,100,30:Export] Click Export to save the map."
             e.stepReply = reply
             e.armEarly(reply, shots: shots, goal: "save the map")
             e.pauseLesson(why: "switched to Slack")
-            check("pause: the card for a step armed early shows its words", card.isShown && card.text == "Click Export to save the map.")
+            check("pause: the wait for a step armed early shows its words, at the top as they've left",
+                  fake.caption.waiting && fake.caption.waitText == "Click Export to save the map." && fake.caption.waitedAway)
         }
     }
 }

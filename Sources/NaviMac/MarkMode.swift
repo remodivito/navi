@@ -4,19 +4,25 @@ import AppKit
 /// clear layer over every display takes the mouse, so drawing never presses
 /// a button underneath; the cursor is a pen, the screen dims a touch, and
 /// a hint says what to do. Each stroke is tidied into a clean, numbered mark
-/// in the user's own ink (screenshots get them in magenta, for Claude). Esc (or Done) finishes; the marks stay up, no
-/// longer taking the mouse, until the question is answered.
+/// in the user's own ink (screenshots get them in magenta, for Claude). ↩ asks
+/// about them and Done on the bar stops drawing: either way the marks stay up,
+/// no longer taking the mouse, until the question is answered. Esc cancels the
+/// lot, as it does on the bar (2026-11-18: Esc puts away what you opened).
 final class MarkMode {
     private(set) var marks: [Mark] = []
     private(set) var isDrawing = false
     var onChange: (([Mark]) -> Void)?
-    /// Esc or Done: back to the question.
+    /// Done drawing with the marks kept: back to the question.
     var onDone: (() -> Void)?
+    /// Esc while drawing: the marks and the question go.
+    var onCancel: (() -> Void)?
+    /// Drawing started or stopped (the bar's Mark button reads Done meanwhile).
+    var onDrawing: ((Bool) -> Void)?
 
-    private var layers: [NSPanel] = []
+    private(set) var layers: [NSPanel] = []
     private var canvases: [MarkCanvas] = []
     private let hint = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    private var keys: [Any] = []
+    private var monitors: [Any] = []
 
     /// On screen: a soft lavender, light and fine (screenshots burn them in magenta).
     static let ink = Look.userInk
@@ -26,35 +32,45 @@ final class MarkMode {
         guard !isDrawing else { return }   // a second start would stack key monitors and cursors
         isDrawing = true
         buildLayers()
-        for (panel, canvas) in zip(layers, canvases) {
-            panel.ignoresMouseEvents = false
-            canvas.drawing = true
-            panel.orderFrontRegardless()
-        }
+        raiseLayers()
         showHint()
         NSCursor.crosshair.push()
-        keys = [NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) },
-                NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) == true ? nil : e }].compactMap { $0 }
-        trace("Mark mode on.")
+        monitors = [NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) },
+                    NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) == true ? nil : e },
+                    // A click another app received got past the layers: say so, and put them back on top.
+                    NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+                        self?.checkLayers(at: [NSEvent.mouseLocation], why: "a click went to another app")
+                    }].compactMap { $0 }
+        trace("Mark mode on: \(layers.count) layer(s).")
+        onDrawing?(true)
+        // Once the layers are up, make sure a click would land on them.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.checkLayers(why: "just after starting") }
     }
 
     /// Done drawing: the marks stay visible but no longer take the mouse.
     func finish() {
-        guard isDrawing else { return }
+        guard stopDrawing() else { return }
+        trace("Mark mode off: \(marks.count) mark(s).")
+        onDone?()
+    }
+
+    /// The pen is put down: the layers let the mouse through again.
+    private func stopDrawing() -> Bool {
+        guard isDrawing else { return false }
         isDrawing = false
         layers.forEach { $0.ignoresMouseEvents = true }
         canvases.forEach { $0.drawing = false }
         hint.orderOut(nil)
         NSCursor.pop()
-        keys.forEach { NSEvent.removeMonitor($0) }
-        keys = []
-        trace("Mark mode off: \(marks.count) mark(s).")
-        onDone?()
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors = []
+        onDrawing?(false)
+        return true
     }
 
     /// Everything gone (asked and answered, or cancelled).
     func clear() {
-        if isDrawing { finish() }
+        if stopDrawing() { trace("Mark mode cancelled: \(marks.count) mark(s) dropped.") }
         marks = []
         canvases.forEach { $0.sync() }
         layers.forEach { $0.orderOut(nil) }
@@ -70,9 +86,14 @@ final class MarkMode {
 
     @discardableResult
     private func key(_ e: NSEvent) -> Bool {
-        if e.keyCode == 53 { DispatchQueue.main.async { self.finish() }; return true }   // Esc
+        if e.keyCode == 53 { DispatchQueue.main.async { self.cancel() }; return true }   // Esc
         if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "z" { DispatchQueue.main.async { self.undo() }; return true }
         return false
+    }
+
+    /// Esc while drawing: whoever opened the bar puts everything away; on its own, the marks go.
+    func cancel() {
+        if let onCancel { onCancel() } else { clear() }
     }
 
     fileprivate func add(_ stroke: [NSPoint]) {
@@ -83,11 +104,10 @@ final class MarkMode {
         onChange?(marks)
     }
 
+    /// Fresh layers every time. A layer kept from an earlier use has twice let
+    /// the first click through to the app beneath (7 Nov, a day-old process);
+    /// a new one never has, and they cost nothing to make.
     private func buildLayers() {
-        guard layers.count != NSScreen.screens.count else {
-            for (panel, screen) in zip(layers, NSScreen.screens) { panel.setFrame(screen.frame, display: false) }
-            return
-        }
         layers.forEach { $0.orderOut(nil) }
         layers = []
         canvases = []
@@ -104,13 +124,48 @@ final class MarkMode {
             let c = MarkCanvas(frame: NSRect(origin: .zero, size: screen.frame.size), mode: self)
             p.contentView = c
             p.setFrame(screen.frame, display: false)
+            c.sync(animated: false)   // marks made before a pause are simply there again
             layers.append(p)
             canvases.append(c)
         }
     }
 
+    /// Puts the layers up to draw on.
+    private func raiseLayers() {
+        for (panel, canvas) in zip(layers, canvases) {
+            panel.ignoresMouseEvents = false
+            canvas.drawing = true
+            panel.orderFrontRegardless()
+        }
+    }
+
+    /// What a click at `p` would land on, when that is neither a mark layer nor
+    /// something meant to sit above them (the type bar, the system's own top windows).
+    private func stray(at p: NSPoint) -> String? {
+        let n = NSWindow.windowNumber(at: p, belowWindowWithWindowNumber: 0)
+        if layers.contains(where: { $0.windowNumber == n }) { return nil }
+        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(max(n, 0))) as? [[String: Any]])?.first
+        let level = info?[kCGWindowLayer as String] as? Int ?? 0
+        if level > NSWindow.Level.screenSaver.rawValue { return nil }
+        return "\(info?[kCGWindowOwnerName as String] as? String ?? "window \(n)") at level \(level)"
+    }
+
+    /// Checks that clicks land on the layers (a few spots on each display, or
+    /// `points`), and if not, says what took them and builds the layers again.
+    private func checkLayers(at points: [NSPoint]? = nil, why: String) {
+        guard isDrawing else { return }
+        let spots = points ?? layers.flatMap { l in
+            [0.25, 0.5, 0.75].map { NSPoint(x: l.frame.minX + l.frame.width * $0, y: l.frame.minY + l.frame.height * $0) }
+        }
+        guard let over = spots.lazy.compactMap({ self.stray(at: $0) }).first else { return }
+        buildLayers()
+        raiseLayers()
+        let still = spots.lazy.compactMap { self.stray(at: $0) }.first
+        trace("Mark layers were under \(over) (\(why)): rebuilt, \(still.map { "still under \($0)" } ?? "on top now").")
+    }
+
     private func showHint() {
-        let text = "Circle, underline, draw an arrow or tap  ·  ⌘Z undo  ·  esc when done"
+        let text = "Circle, underline, draw an arrow or tap  ·  ⌘Z undo  ·  ↩ to ask  ·  esc to cancel"
         let label = NSTextField(labelWithString: text)
         label.font = Look.ui(12.5, .medium)
         label.textColor = Look.warmWhite
@@ -208,7 +263,7 @@ private final class MarkCanvas: NSView {
     }
 
     override func mouseDown(with e: NSEvent) {
-        guard drawing else { return }
+        guard drawing else { trace("Mark layer clicked while not drawing."); return }
         stroke = [global(e)]
         live.removeAllAnimations()
         live.opacity = 1
@@ -259,7 +314,7 @@ private final class MarkCanvas: NSView {
     #endif
 
     /// Brings the drawn marks up to date: new ones draw in, removed ones fade.
-    func sync() {
+    func sync(animated: Bool = true) {
         let marks = mode?.allMarks ?? []
         while shown.count > marks.count {
             let gone = shown.removeLast()
@@ -268,15 +323,15 @@ private final class MarkCanvas: NSView {
             gone.opacity = 0
             CATransaction.commit()
         }
-        for i in shown.count..<marks.count { add(marks[i], number: i + 1) }
+        for i in shown.count..<marks.count { add(marks[i], number: i + 1, animated: animated) }
     }
 
-    private func add(_ m: Mark, number: Int) {
+    private func add(_ m: Mark, number: Int, animated: Bool = true) {
         let group = CALayer()
         group.frame = bounds
         let ink = MarkMode.ink
         let path = m.path(local)
-        let calm = Buddy.reduceMotion
+        let calm = Buddy.reduceMotion || !animated
         if m.kind == .ring || m.kind == .scribble {
             // A light fill, like a highlighter, so the area reads as chosen.
             let fill = CAShapeLayer()

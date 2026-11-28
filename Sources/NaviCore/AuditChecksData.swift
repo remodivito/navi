@@ -12,7 +12,7 @@ public enum AuditChecksData {
         // the time, NTP corrects it after sleep) `t` goes negative; the frame must
         // still come out rather than trap on an empty range. Before the fix this
         // check crashed the whole run instead of failing.
-        let backwards = [Owl.Mood.thinking, .listening, .writing, .resting, .celebrate, .peek, .idle].map {
+        let backwards = [Owl.Mood.thinking, .writing, .resting, .celebrate, .peek, .idle].map {
             Owl.frame($0, at: -0.7).grid.count == 11
         }
         check("owl frames survive a clock that went backwards", backwards.allSatisfy { $0 }

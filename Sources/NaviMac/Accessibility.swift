@@ -92,17 +92,239 @@ enum AX {
     /// (AppKit global) so the drawing can lock onto it. The rule lives in
     /// `SnapRule` so the eval scores exactly this behaviour.
     static func snap(_ p: NSPoint, on screen: NSScreen, frontPID: pid_t?) -> NSRect? {
-        guard trusted, var el = element(at: p, frontPID: frontPID) else { return nil }
+        guard trusted, let hit = element(at: p, frontPID: frontPID) else { return nil }
         let screenArea = screen.frame.width * screen.frame.height
+        var el = hit
         for _ in 0..<SnapRule.maxClimb {
-            if let role: String = attr(el, kAXRoleAttribute), let f = frame(el),
-               SnapRule.isSnappable(role: role, frame: f, screenArea: screenArea) {
-                return appKitRect(f)
+            guard let role: String = attr(el, kAXRoleAttribute), SnapRule.climbsPast(role) else { break }
+            if let f = frame(el), SnapRule.isSnappable(role: role, pressable: pressable(el), frame: f, screenArea: screenArea) {
+                if named(el) || SnapRule.mayBeEmpty(role) {
+                    // The field inside a combo box is the combo box, arrow and all.
+                    if role == "AXTextField", let parent: AXUIElement = attr(el, kAXParentAttribute),
+                       (attr(parent, kAXRoleAttribute) as String?) == "AXComboBox", let pf = frame(parent) { return appKitRect(pf) }
+                    return appKitRect(f)
+                }
+                break   // something invisible on top: look under it
             }
             guard let parent: AXUIElement = attr(el, kAXParentAttribute) else { break }
             el = parent
         }
+        return underneath(axPoint(p), pid: pid(hit), screenArea: screenArea).map(appKitRect)
+    }
+
+    static func pressable(_ el: AXUIElement) -> Bool {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success else { return false }
+        return (names as? [String])?.contains(kAXPressAction) ?? false
+    }
+
+    static func named(_ el: AXUIElement) -> Bool {
+        SnapRule.hasName([attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute),
+                          attr(el, kAXValueAttribute), attr(el, kAXHelpAttribute)])
+    }
+
+    /// The control under whatever the hit test found: down from the app's window at `q`
+    /// (AX coordinates), opening only elements that hold the point, within a budget.
+    /// A few milliseconds in QGIS, where the window's undrawn title covers four toolbar buttons.
+    static func underneath(_ q: CGPoint, pid: pid_t, screenArea: CGFloat) -> CGRect? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        let windows: [AXUIElement] = attr(app, kAXWindowsAttribute) ?? []
+        var frontier = windows.filter { frame($0)?.contains(q) ?? false }.prefix(1).map { $0 }
+        var seen: [SnapRule.Seen] = []
+        var checked = 0
+        let deadline = Date().addingTimeInterval(SnapRule.searchBudget)
+        while !frontier.isEmpty, checked < SnapRule.searchLimit, Date() < deadline {
+            var next: [AXUIElement] = []
+            for e in frontier {
+                for c in (attr(e, kAXChildrenAttribute) as [AXUIElement]?) ?? [] {
+                    checked += 1
+                    guard let f = frame(c), f.width > 0 || f.height > 0 else { next.append(c); continue }   // a container with no frame
+                    guard f.insetBy(dx: -1, dy: -1).contains(q) else { continue }
+                    if let role: String = attr(c, kAXRoleAttribute) {
+                        seen.append(.init(role: role, frame: f, named: named(c), pressable: !SnapRule.controls.contains(role) && pressable(c)))
+                    }
+                    next.append(c)
+                }
+            }
+            frontier = next
+        }
+        return SnapRule.underneath(seen, at: q, screenArea: screenArea)
+    }
+
+    /// Opens the line to the front app early, while Claude is thinking, so a search under
+    /// a cover later doesn't pay for the first call (around 50 ms after a pause).
+    static func warm(pid: pid_t) {
+        guard trusted else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        let windows: [AXUIElement] = attr(app, kAXWindowsAttribute) ?? []
+        if let w = windows.first { _ = attr(w, kAXChildrenAttribute) as [AXUIElement]? }
+    }
+
+    // MARK: Menus
+
+    /// The menus last read from each app, so a question never waits on a slow one.
+    private static let menuLock = NSLock()
+    nonisolated(unsafe) private static var menuCache: [pid_t: [MenuKeys.Item]] = [:]
+
+    /// The app's menu items with their real shortcuts, read now: a full read when it comes
+    /// forward (in the background, ~80–200 ms), a quick one when asked (~15 ms once warm).
+    /// Falls back to the last read when this one fails or runs out of time.
+    static func menus(pid: pid_t) -> [MenuKeys.Item]? {
+        guard trusted else { return nil }
+        let t0 = Date()
+        let read = readMenus(pid: pid)
+        menuLock.lock(); defer { menuLock.unlock() }
+        if let read, !read.partial { menuCache[pid] = read.items }
+        let out = (read?.partial == false ? read?.items : nil) ?? menuCache[pid] ?? read?.items
+        trace(String(format: "Menus: %d items in %.0f ms%@", out?.count ?? 0, Date().timeIntervalSince(t0) * 1000,
+                          read == nil ? " (unreadable)" : read!.partial ? " (partial)" : ""))
+        return out
+    }
+
+    /// Where `path[depth]` is now, in AppKit points: the menu-bar item for depth 0 (where it
+    /// is even while a full-screen app hides the bar), an item of an open menu after that.
+    /// Nil while its menu is closed: a closed menu's items have no size.
+    static func menuItem(_ path: [String], depth: Int, pid: pid_t) -> Shell.MenuSpot? {
+        guard trusted, depth < path.count else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        guard var el: AXUIElement = attr(app, kAXMenuBarAttribute) else { return nil }
+        for i in 0...depth {
+            // Under a menu-bar item or a submenu item sits an AXMenu; its children are the items.
+            var kids: [AXUIElement] = attr(el, kAXChildrenAttribute) ?? []
+            if i > 0, kids.count == 1, (attr(kids[0], kAXRoleAttribute) as String?) == kAXMenuRole {
+                kids = attr(kids[0], kAXChildrenAttribute) ?? []
+            }
+            let want = MenuKeys.clean(path[i])
+            guard let next = kids.first(where: { (attr($0, kAXTitleAttribute) as String?).map(MenuKeys.clean) == want }) else { return nil }
+            el = next
+        }
+        guard let f = frame(el), f.width > 1, f.height > 1 else { return nil }
+        var hidden = false
+        if depth == 0, let window: AXUIElement = attr(app, kAXFocusedWindowAttribute) {
+            hidden = (attr(window, "AXFullScreen") as Bool?) == true
+        }
+        return Shell.MenuSpot(frame: appKitRect(f), barHidden: hidden)
+    }
+
+    /// An item of an open list by its name, in AppKit points: a pop-up button's menu, a combo
+    /// box's drop-down, a web page's select. Looked for among the app's open menus and its
+    /// windows other than the one holding `control` first, then under that window, within a
+    /// budget (1500 elements, 0.2 s), only inside the reach of a list opened from `control`
+    /// (800 pt above or below it). Nil while the list is closed, or the app doesn't expose it:
+    /// the shell then reads the screen (`Capture.find`).
+    static func listItem(_ title: String, near control: CGRect, pid: pid_t) -> CGRect? {
+        guard trusted else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        let want = MenuKeys.clean(title).lowercased()
+        let reach = control.insetBy(dx: -max(control.width, 200), dy: -800)
+        var deadline = Date().addingTimeInterval(0.2)
+        var seen = 0
+        var loose = false   // a second pass: a row named by the start of the word (pop for population)
+        func search(_ el: AXUIElement, depth: Int) -> CGRect? {
+            seen += 1
+            guard seen <= 1500, depth < 12, Date() < deadline else { return nil }
+            let f = frame(el).map(appKitRect)
+            if let f, !f.intersects(reach) { return nil }
+            // A closed menu has no size, and its items would use up the budget (the Apple and
+            // File menus alone, before View); an open one is where a pop-up's items are.
+            if (f == nil || f!.width <= 1), (attr(el, kAXRoleAttribute) as String?) == kAXMenuRole { return nil }
+            // A row of a list: short, and not the control itself showing its current choice. A Qt
+            // pop-up lays its current item over the control and the rest touching it above and
+            // below, so only a row whose middle is in the control's is the control.
+            if let f, f.height <= 60, f.width > 1, !SnapRule.overControl(f, control) {
+                let names: [String?] = [attr(el, kAXTitleAttribute), attr(el, kAXValueAttribute), attr(el, kAXDescriptionAttribute)]
+                if names.contains(where: { $0.map { name in
+                    let n = MenuKeys.clean(name).lowercased()
+                    return n == want || loose && SnapRule.sameWord(n, want)
+                } ?? false }) { return f }
+            }
+            for kid in (attr(el, kAXChildrenAttribute) as [AXUIElement]?) ?? [] {
+                if let hit = search(kid, depth: depth + 1) { return hit }
+            }
+            return nil
+        }
+        // Open menus and small windows (a list of its own) first, then big windows, the one
+        // holding the control last: a big window can use up the budget on its own.
+        let focused: AXUIElement? = attr(app, kAXFocusedWindowAttribute)
+        let kids: [AXUIElement] = attr(app, kAXChildrenAttribute) ?? []
+        func rank(_ el: AXUIElement) -> Int {
+            if (attr(el, kAXRoleAttribute) as String?) == kAXMenuRole { return 0 }
+            guard let f = frame(el), f.width * f.height > 500 * 500 else { return 0 }
+            return focused.map { CFEqual($0, el) } ?? false ? 2 : 1
+        }
+        let roots = kids.map({ ($0, rank($0)) }).sorted(by: { $0.1 < $1.1 }).map(\.0)
+        for pass in [false, true] {
+            loose = pass
+            seen = 0
+            deadline = Date().addingTimeInterval(0.2)
+            for root in roots { if let hit = search(root, depth: 0) { return hit } }
+        }
         return nil
+    }
+
+    /// Submenus that hold the user's documents or the system's, not the app's commands.
+    static let privateMenus: Set<String> = ["Open Recent", "Recent Projects", "Recent Files", "Window", "Services"]
+
+    /// The menu bar, one batched attribute read per item, within limits so a huge or hung
+    /// app can't stall: 0.25 s per message, 3000 elements, 0.5 s in all, 7 levels.
+    private static func readMenus(pid: pid_t) -> (items: [MenuKeys.Item], partial: Bool)? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let bar: AXUIElement = attr(app, kAXMenuBarAttribute) else { return nil }
+        let keys = [kAXRoleAttribute, kAXTitleAttribute, kAXChildrenAttribute,
+                    "AXMenuItemCmdChar", "AXMenuItemCmdVirtualKey", "AXMenuItemCmdModifiers"] as CFArray
+        let deadline = Date().addingTimeInterval(0.5)
+        var items: [MenuKeys.Item] = []
+        var seen = 0, partial = false
+        func walk(_ el: AXUIElement, _ path: [String], _ depth: Int) {
+            guard !partial else { return }
+            seen += 1
+            if seen > 3000 || Date() > deadline { partial = true; return }
+            var values: CFArray?
+            guard depth < 8, AXUIElementCopyMultipleAttributeValues(el, keys, [], &values) == .success,
+                  let v = values as? [Any], v.count == 6 else { return }
+            let role = v[0] as? String ?? "", title = v[1] as? String ?? ""
+            var here = path
+            if role == kAXMenuBarItemRole || role == kAXMenuItemRole {
+                // The Apple menu is the system's; recent files and windows are the user's.
+                if title.isEmpty || privateMenus.contains(MenuKeys.clean(title)) || (depth == 1 && title == "Apple") { return }
+                here.append(title)
+                if role == kAXMenuItemRole {
+                    items.append(MenuKeys.Item(path: here, chord: chord(char: v[3] as? String, virtualKey: v[4] as? Int, modifiers: v[5] as? Int ?? 0)))
+                }
+            }
+            for child in v[2] as? [AXUIElement] ?? [] { walk(child, here, depth + 1) }
+        }
+        walk(bar, [], 0)
+        return (items, partial)
+    }
+
+    /// Function and named keys by virtual key code.
+    static let virtualKeys: [Int: String] = [
+        122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8", 101: "F9", 109: "F10",
+        103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15", 106: "F16", 64: "F17", 79: "F18", 80: "F19",
+        48: "Tab", 36: "Return", 76: "Return", 53: "Esc", 49: "Space", 51: "Delete", 117: "Delete",
+        123: "Left", 124: "Right", 125: "Down", 126: "Up",
+    ]
+
+    /// A menu item's shortcut from its accessibility attributes. The modifier bits are
+    /// Shift 1, Option 2, Control 4, and 8 for "no ⌘".
+    static func chord(char: String?, virtualKey: Int?, modifiers: Int) -> MenuKeys.Chord? {
+        var key = char ?? ""
+        // Function and arrow keys come as control characters or AppKit's private ones (NSF3FunctionKey…).
+        if key.isEmpty || key.unicodeScalars.allSatisfy({ CharacterSet.controlCharacters.contains($0) || (0xF700...0xF8FF).contains($0.value) }) {
+            guard let vk = virtualKey, let named = virtualKeys[vk] else { return nil }
+            key = named
+        }
+        var mods: MenuKeys.Chord.Mods = modifiers & 8 == 0 ? .command : []
+        if modifiers & 1 != 0 { mods.insert(.shift) }
+        if modifiers & 2 != 0 { mods.insert(.option) }
+        if modifiers & 4 != 0 { mods.insert(.control) }
+        return MenuKeys.Chord(mods, key)
     }
 
     /// The on/off switch for `name` in System Settings' open list (Screen Recording,

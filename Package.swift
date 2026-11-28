@@ -6,11 +6,6 @@ import Foundation
 // on dev-only code: the History window then also keeps screenshots. Without
 // it, as in any open-source build, that code isn't compiled in.
 let devBuild = FileManager.default.fileExists(atPath: Context.packageDirectory + "/.dev-build")
-// A `.with-kokoro` file builds in the on-device Kokoro voice (about 380 MB in the
-// app), from the folder NAVI_KOKORO_DIR names (with kokoro-coreml/swift-tts, bundle
-// and metal-wheel in it). Navi is text first for now, so it's off.
-let kokoroDir = Context.environment["NAVI_KOKORO_DIR"] ?? ""
-let withKokoro = FileManager.default.fileExists(atPath: Context.packageDirectory + "/.with-kokoro") && !kokoroDir.isEmpty
 
 let devDefines: [SwiftSetting] = devBuild ? [.define("SP_DEV_SCREENSHOTS")] : []
 
@@ -24,12 +19,11 @@ let shellProducts: [Product] = [
     .executable(name: "Navi", targets: ["NaviMac"]),
 ]
 let shellTargets: [Target] = [
-    // The Mac shell: windows, drawing, capture, hotkeys, voice.
+    // The Mac shell: windows, drawing, capture, hotkeys.
     .executableTarget(
         name: "NaviMac",
-        dependencies: ["NaviCore", .product(name: "Sparkle", package: "Sparkle")]
-            + (withKokoro ? [.product(name: "KokoroTTS", package: "KokoroTTS")] : []),
-        swiftSettings: devDefines + (withKokoro ? [.define("SP_KOKORO")] : []),
+        dependencies: ["NaviCore", .product(name: "Sparkle", package: "Sparkle")],
+        swiftSettings: devDefines,
         linkerSettings: [
             .linkedFramework("Carbon"),
             .linkedFramework("ScreenCaptureKit"),
@@ -73,11 +67,9 @@ let package = Package(
     products: [
         .library(name: "NaviCore", targets: ["NaviCore"]),
         .executable(name: "navi-core-check", targets: ["navi-core-check"]),
+        .executable(name: "navi-replay", targets: ["navi-replay"]),
     ] + shellProducts,
-    dependencies: shellDependencies + (withKokoro ? [
-        // On-device neural voice (Apache 2.0), with word timings added.
-        .package(name: "KokoroTTS", path: kokoroDir + "/kokoro-coreml/swift-tts"),
-    ] : []),
+    dependencies: shellDependencies,
     targets: [
         // The teaching logic, shared with a future Windows shell: Foundation only
         // (CGPoint and CGRect come with Foundation on every platform). No AppKit,
@@ -89,6 +81,11 @@ let package = Package(
         // The core's self-tests on their own, for any platform.
         .executableTarget(
             name: "navi-core-check",
+            dependencies: ["NaviCore"]
+        ),
+        // Saved lessons replayed through the core, as a regression net for the teaching logic.
+        .executableTarget(
+            name: "navi-replay",
             dependencies: ["NaviCore"]
         ),
     ] + shellTargets

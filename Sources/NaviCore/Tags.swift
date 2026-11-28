@@ -9,9 +9,13 @@ import CoreGraphics   // CGPoint and CGRect; on Windows and Linux they come with
 public enum Annotation: Equatable {
     case point(CGPoint, label: String?, screen: Int)
     case shape(ShapeKind, [CGPoint], label: String?, screen: Int)
-    case target(CGPoint, radius: CGFloat, label: String?, screen: Int)
+    /// `box`: the control's size in screenshot pixels, when the tag gave a box (x,y,w,h)
+    /// rather than a centre and radius; the point is then the box's centre.
+    /// `double`: the move the tag named ([STEP:double:…] true, [STEP:click:…] false); nil for
+    /// the older TARGET form, where the step's sentence decides.
+    case target(CGPoint, radius: CGFloat, label: String?, screen: Int, box: CGSize? = nil, double: Bool? = nil)
     /// Like a target, but the step advances when the pointer rests on it.
-    case hover(CGPoint, radius: CGFloat, label: String?, screen: Int)
+    case hover(CGPoint, radius: CGFloat, label: String?, screen: Int, box: CGSize? = nil)
     /// A work area: top-left corner plus size, in screenshot pixels.
     case highlight(CGRect, label: String?, screen: Int)
     /// Handwritten text (a formula, a worked example, a note) whose top-left is at the point.
@@ -26,12 +30,16 @@ public enum Annotation: Equatable {
     /// "Show me": a ghost pointer acts out a drag from the first point to the last.
     /// Nothing is clicked or moved; it's for motions Navi can't watch.
     case demo([CGPoint], label: String?, screen: Int)
+    /// A piece of a sketch on the note card beside the app ([SKETCH:title]<<<program>>>): the
+    /// statements of one `say`, in the sketch language (`Resources/Shared/sketch/engine.js`). `append`: it
+    /// goes on the note already open (a later `say` of the block, or a [SKETCH:+] block).
+    case sketch(title: String?, program: String, append: Bool)
 
     public var screen: Int {
         switch self {
-        case .point(_, _, let s), .shape(_, _, _, let s), .target(_, _, _, let s), .hover(_, _, _, let s),
+        case .point(_, _, let s), .shape(_, _, _, let s), .target(_, _, _, let s, _, _), .hover(_, _, _, let s, _),
              .highlight(_, _, let s), .write(_, _, let s), .quiz(_, _, _, let s), .demo(_, _, let s): return s
-        case .open, .download: return TagParser.cursorScreen
+        case .open, .download, .sketch: return TagParser.cursorScreen
         }
     }
 
@@ -42,16 +50,31 @@ public enum Annotation: Equatable {
 
     public var label: String? {
         switch self {
-        case .point(_, let l, _), .shape(_, _, let l, _), .target(_, _, let l, _), .hover(_, _, let l, _),
+        case .point(_, let l, _), .shape(_, _, let l, _), .target(_, _, let l, _, _, _), .hover(_, _, let l, _, _),
              .highlight(_, let l, _), .quiz(_, _, let l, _), .demo(_, let l, _): return l
         case .write(_, let text, _): return text
+        case .sketch(let title, _, _): return title
         case .open, .download: return nil
         }
+    }
+
+    /// A piece of a sketch: drawn on the note card as its words are read, never early.
+    public var isSketch: Bool {
+        if case .sketch = self { return true } else { return false }
     }
 
     /// Advances a walkthrough when the user acts on it.
     public var isStep: Bool {
         switch self { case .target, .hover, .quiz: return true; default: return false }
+    }
+
+    /// The move a step tag named, when it did: nil for the older TARGET form.
+    public var stepKind: Walkthrough.Step.Kind? {
+        switch self {
+        case .target(_, _, _, _, _, let double): return double.map { $0 ? .double : .click }
+        case .hover: return .hover
+        default: return nil
+        }
     }
 }
 
@@ -64,6 +87,17 @@ public struct Beat: Equatable {
     public var practice = false
     /// Where Navi's light points as words are read ("[@x,y]gain"): no ink, just attention.
     public var stops: [Stop] = []
+    /// Words that name a declared thing ("[=a]a"): they take that thing's colour.
+    public var refs: [Ref] = []
+
+    public struct Ref: Equatable {
+        /// Which word of `text` (split on spaces) names it.
+        public let word: Int
+        /// The declared name, lowercased.
+        public let name: String
+
+        public init(word: Int, name: String) { (self.word, self.name) = (word, name) }
+    }
 
     public struct Stop: Equatable {
         /// Which word of `text` (split on spaces) the light arrives with.
@@ -74,8 +108,8 @@ public struct Beat: Equatable {
         public init(word: Int, point: CGPoint) { (self.word, self.point) = (word, point) }
     }
 
-    public init(text: String, annotation: Annotation?, practice: Bool = false, stops: [Stop] = []) {
-        (self.text, self.annotation, self.practice, self.stops) = (text, annotation, practice, stops)
+    public init(text: String, annotation: Annotation?, practice: Bool = false, stops: [Stop] = [], refs: [Ref] = []) {
+        (self.text, self.annotation, self.practice, self.stops, self.refs) = (text, annotation, practice, stops, refs)
     }
 }
 
@@ -131,7 +165,8 @@ public struct Keep: Equatable {
 ///   [HOVER:x,y,r:label]                 hover-to-reveal step
 ///   [WRITE:x,y:text]                    handwritten text, top-left at x,y
 ///   [SHAPE:arrow:x1,y1;x2,y2:label]     line | arrow | curve | polygon take 2+ points (polygon 3+)
-///   [SHAPE:circle:cx,cy;ex,ey:label]    centre, then a point on the ring
+///   [RING:x,y,w,h:label]                a loop that hugs one thing's box (top-left, width, height)
+///   [SHAPE:circle:cx,cy;ex,ey:label]    a true circle: centre, then a point on it (older replies)
 ///   [TARGET:x,y,r:label]                click-to-advance target (r defaults to 74)
 ///   [QUIZ:x,y,r:label]                  a practice click, graded but not drawn
 ///   [TYPE:x,y]<<<text>>>                type into a field (coordinates optional)
@@ -143,17 +178,26 @@ public struct Keep: Equatable {
 /// body whole. Labels are optional and can't contain colons.
 public enum TagParser {
     private static let tagRegex = try! NSRegularExpression(
-        pattern: #"\[(POINT|SHAPE|TARGET|HOVER|HIGHLIGHT|WRITE|QUIZ|OPEN|DOWNLOAD|SHOWME):([^\]\n]*)\]"#, options: [.caseInsensitive])
+        pattern: #"\[(POINT|RING|SHAPE|STEP|TARGET|HOVER|HIGHLIGHT|WRITE|QUIZ|OPEN|DOWNLOAD|SHOWME|SKETCH):([^\]\n]*)\]"#, options: [.caseInsensitive])
+    /// A sketch block spans lines and holds brackets and colons of its own. SVG ends in ">",
+    /// so the closer is the first ">>>" not followed by another ">" ("</text>>>>" keeps its tag).
+    private static let sketchRegex = try! NSRegularExpression(
+        pattern: #"\[SKETCH(?::([^\]\n]*))?\]\s*<<<\s*([\s\S]*?)\s*>>>(?!>)"#, options: [.caseInsensitive])
+    private static let unfinishedSketch = try! NSRegularExpression(
+        pattern: #"\[SKETCH(?::[^\]\n]*)?\]\s*<<<(?![\s\S]*>>>(?!>))[\s\S]*$"#, options: [.caseInsensitive])
     private static let typeRegex = try! NSRegularExpression(
         pattern: #"\[TYPE(?::([^\]\n]*))?\]\s*<<<\s*([\s\S]*?)\s*>>>"#, options: [.caseInsensitive])
     private static let keepRegex = try! NSRegularExpression(
         pattern: #"\[(COPY|NOTE|REMIND)(?::([^\]\n]*))?\]\s*<<<\s*([\s\S]*?)\s*>>>"#, options: [.caseInsensitive])
     // While streaming: a tag or a TYPE, COPY, NOTE or REMIND block that hasn't closed yet.
     private static let unfinishedType = try! NSRegularExpression(
-        pattern: #"\[(?:TYPE|COPY|NOTE|REMIND)[^\]\n]*\]\s*(?:<<<(?![\s\S]*>>>)[\s\S]*)?$"#, options: [.caseInsensitive])
+        pattern: #"\[(?:TYPE|COPY|NOTE|REMIND|SKETCH)[^\]\n]*\]\s*(?:<<<(?![\s\S]*>>>)[\s\S]*)?$"#, options: [.caseInsensitive])
     private static let unfinishedTag = try! NSRegularExpression(
         pattern: #"\[[A-Za-z]*(?::[^\]\n]*)?$"#)
-    private static let spaceBeforePunct = try! NSRegularExpression(pattern: #"\s+([.,!?;:])"#)
+    /// The gap a tag leaves before punctuation ("Click [STEP:…] ."), closed only where the mark
+    /// ends a clause: one that starts a token is the token's (" :w" is a Vim command, and
+    /// "Type:w" read wrong in the 4 Nov Neovim take).
+    private static let spaceBeforePunct = try! NSRegularExpression(pattern: #"\s+([.,!?;:])(?=$|[\s"”'’)\]])"#)
 
     /// The topic a reply names ("[TOPIC:Pythagoras]"), shown on the topic pill.
     public static func topic(_ reply: String) -> String? {
@@ -165,7 +209,7 @@ public enum TagParser {
     private static let topicRegex = try! NSRegularExpression(pattern: #"\[TOPIC:([^\]\n]+)\]\s*"#)
     private static func withoutTopic(_ s: String) -> String {
         var s = s
-        for r in [topicRegex, moodRegex, outlineRegex, resumeRegex, skillRegex, materialRegex] {
+        for r in [topicRegex, moodRegex, outlineRegex, namesRegex, resumeRegex, skillRegex, materialRegex, doneRegex] {
             s = r.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
         }
         return plain(s)
@@ -180,6 +224,28 @@ public enum TagParser {
         return steps.isEmpty ? nil : Array(steps.prefix(30))
     }
     private static let outlineRegex = try! NSRegularExpression(pattern: #"\[OUTLINE:([^\]\n]+)\]\s*"#)
+
+    /// The things a reply will colour ("[NAMES:a | b | c]"), lowercased, at most four, in
+    /// the order declared. Only before the first drawing: one that comes later is ignored,
+    /// so nothing is recoloured once it's drawn.
+    public static func names(_ reply: String) -> [String]? {
+        let ns = reply as NSString
+        guard let m = namesRegex.firstMatch(in: reply, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        if let first = tagRegex.firstMatch(in: reply, range: NSRange(location: 0, length: ns.length)), first.range.location < m.range.location { return nil }
+        var seen: [String] = []
+        for n in ns.substring(with: m.range(at: 1)).split(separator: "|") {
+            let name = n.trimmingCharacters(in: .whitespaces).lowercased()
+            if !name.isEmpty, !seen.contains(name) { seen.append(name) }
+        }
+        return seen.isEmpty ? nil : Array(seen.prefix(4))
+    }
+    private static let namesRegex = try! NSRegularExpression(pattern: #"\[NAMES:([^\]\n]+)\]\s*"#)
+
+    /// Whether a reply says the task is finished ("[DONE] That's it: the cities are bigger.").
+    public static func done(_ reply: String) -> Bool {
+        doneRegex.firstMatch(in: reply, range: NSRange(location: 0, length: (reply as NSString).length)) != nil
+    }
+    private static let doneRegex = try! NSRegularExpression(pattern: #"\[DONE\]\s*"#, options: [.caseInsensitive])
 
     /// The kept lesson a reply picks up ("[RESUME:3fa9c2d1]"), if any.
     public static func resume(_ reply: String) -> String? {
@@ -211,13 +277,13 @@ public enum TagParser {
     }
     private static let skillRegex = try! NSRegularExpression(pattern: #"\[SKILL:([^\]\n]+)\]\s*"#)
 
-    // Web-search habits that don't belong in a caption read aloud: a list of sources,
+    // Web-search habits that don't belong in a caption: a list of sources,
     // markdown links (the words stay), code ticks and bold.
     private static let sourcesRegex = try! NSRegularExpression(
         pattern: #"(?m)^[ \t]*\**Sources?\**:?\**[ \t]*\n(?:[ \t]*(?:[-*•].*)?(?:\n|$))*"#, options: [.caseInsensitive])
     private static let linkRegex = try! NSRegularExpression(pattern: #"\[([^\]\n]+)\]\((?:https?://|www\.)[^)\s]*\)"#)
 
-    /// The reply as plain words: what a caption shows and a voice reads.
+    /// The reply as plain words: what a caption shows.
     static func plain(_ s: String) -> String {
         var s = sourcesRegex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
         s = linkRegex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
@@ -247,8 +313,84 @@ public enum TagParser {
         return practiceRegex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
     }
 
+    /// Sketch blocks folded into one-line tags, `[SKETCH:title:base64 program]`, so a sketch
+    /// parses and plays like any mark: the block itself spans lines and holds brackets and
+    /// colons. A block is split at its `say("…")` statements into one tag per say, each
+    /// followed by the say's words on its line, so every say is a beat: its words are read
+    /// while its statements draw. The first piece carries the title, the rest append. A block
+    /// with no say is one tag, taking the sentence after it like any mark. An unclosed block
+    /// (still streaming) is dropped.
+    static func foldSketches(_ s: String) -> String {
+        let s = unfinishedSketch.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+        let ns = s as NSString
+        var out = s
+        for m in sketchRegex.matches(in: s, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let title = (m.range(at: 1).location == NSNotFound ? "" : ns.substring(with: m.range(at: 1)))
+                .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ":", with: " ")
+            let program = ns.substring(with: m.range(at: 2))
+            var lines: [String] = []
+            var first = true
+            for (piece, said) in sketchPieces(program) {
+                let head = first ? title : "+"
+                first = false
+                lines.append("[SKETCH:\(head):\(Data(piece.utf8).base64EncodedString())]" + (said.map { " " + $0 } ?? ""))
+            }
+            // Pieces end their line, so the sentence after the block (no say) joins the last one.
+            out = (out as NSString).replacingCharacters(in: m.range, with: lines.joined(separator: "\n"))
+        }
+        return out
+    }
+
+    private static let sayRegex = try! NSRegularExpression(pattern: #"^\s*say\s*\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"#)
+
+    /// A program cut at its `say` statements: (the statements of each say, starting with the
+    /// say line; its words). Statements before the first say belong to it. No say: one piece.
+    static func sketchPieces(_ program: String) -> [(String, String?)] {
+        var pieces: [(String, String?)] = []
+        var current: [String] = [], said: String?
+        func close() {
+            let text = current.joined(separator: "\n")
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || said != nil { pieces.append((text, said)) }
+        }
+        for line in program.components(separatedBy: "\n") {
+            let ns = line as NSString
+            if let m = sayRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                if said != nil { close(); current = [] }   // lines before the first say stay with it
+                let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+                said = ns.substring(with: r).replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\'", with: "'")
+                current.append(line)
+            } else {
+                current.append(line)
+            }
+        }
+        close()
+        return pieces.isEmpty ? [(program, nil)] : pieces
+    }
+
+    /// A reply with Claude's slips mended before anything reads it: a box written with a
+    /// colon for its last comma (`[STEP:click:490,113,522:22:label]`, read as a radius of
+    /// 522), and a step corrected by a second tag for the same thing ("Wait, correcting the
+    /// box: [STEP:…]"), where the last tag stands and the words between them go.
+    public static func repaired(_ reply: String) -> String {
+        var s = boxColonRegex.stringByReplacingMatches(in: reply, range: NSRange(location: 0, length: (reply as NSString).length), withTemplate: "[$1:$2,$3:")
+        let ns = s as NSString
+        let steps = stepTagRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+        if steps.count >= 2, let first = steps.first, let last = steps.last {
+            let label = { (m: NSTextCheckingResult) in ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces).lowercased() }
+            if label(first) == label(last) {
+                s = ns.replacingCharacters(in: NSRange(location: first.range.location, length: last.range.location - first.range.location), with: "")
+            }
+        }
+        return s
+    }
+    private static let boxColonRegex = try! NSRegularExpression(
+        pattern: #"\[(STEP:\s*\w+|TARGET)\s*:\s*(\d+\s*,\s*\d+\s*,\s*\d+)\s*:\s*(\d+)\s*:"#, options: [.caseInsensitive])
+    /// A STEP tag and its label (the last segment that isn't a screen number).
+    private static let stepTagRegex = try! NSRegularExpression(
+        pattern: #"\[STEP:[^\]\n]*:([^\]\n:]+?)\s*(?::\s*screen\s*\d+\s*)?\]"#, options: [.caseInsensitive])
+
     public static func parse(_ reply: String) -> ParsedReply {
-        let reply = withoutPractice(reply)
+        let reply = foldSketches(withoutPractice(repaired(reply)))
         let ns = reply as NSString
         let full = NSRange(location: 0, length: ns.length)
 
@@ -280,7 +422,7 @@ public enum TagParser {
         }
         var stripped = keepRegex.stringByReplacingMatches(in: reply, range: full, withTemplate: "")
         stripped = typeRegex.stringByReplacingMatches(in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length), withTemplate: "")
-        for regex in [tagRegex, unfinishedType, unfinishedTag, anchorRegex, unfinishedAnchor] {
+        for regex in [tagRegex, unfinishedType, unfinishedTag, anchorRegex, unfinishedAnchor, refRegex, unfinishedRef] {
             stripped = regex.stringByReplacingMatches(
                 in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length), withTemplate: "")
         }
@@ -299,7 +441,7 @@ public enum TagParser {
     public static func beats(_ reply: String) -> [Beat] {
         // The practice marker becomes an invisible boundary: no sentence runs across it,
         // and every beat from it on is practice.
-        let clean = withoutTopic(reply)
+        let clean = foldSketches(withoutTopic(repaired(reply)))
         let reply = practiceRegex.stringByReplacingMatches(in: clean, range: NSRange(location: 0, length: (clean as NSString).length),
                                                            withTemplate: practiceMark)
         var body = keepRegex.stringByReplacingMatches(in: reply, range: NSRange(location: 0, length: (reply as NSString).length), withTemplate: "")
@@ -389,33 +531,84 @@ public enum TagParser {
         return beats.map(withStops).filter { !$0.text.isEmpty || $0.annotation != nil }
     }
 
-    /// Takes the "[@x,y]" anchors out of a beat's words, remembering which word each
-    /// one belongs to (the word it's attached to, or the next one).
+    /// Takes the "[@x,y]" anchors and "[=name]" references out of a beat's words,
+    /// remembering which word each belongs to (the word it's attached to, or the next
+    /// one). Reference names may have spaces ("[=side a]").
     public static func withStops(_ beat: Beat) -> Beat {
-        guard beat.text.contains("[@") else { return beat }
-        var b = beat, words: [String] = [], pending: CGPoint?
-        for token in beat.text.split(separator: " ").map(String.init) {
+        guard beat.text.contains("[@") || beat.text.contains("[=") else { return beat }
+        var text = beat.text
+        text = unfinishedRef.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "")
+        // Spaces inside a reference mustn't split it into words.
+        let ts = text as NSString
+        var joined = "", last = 0
+        for m in refRegex.matches(in: text, range: NSRange(location: 0, length: ts.length)) {
+            joined += ts.substring(with: NSRange(location: last, length: m.range.location - last))
+            joined += ts.substring(with: m.range).replacingOccurrences(of: " ", with: refSpace)
+            last = NSMaxRange(m.range)
+        }
+        joined += ts.substring(from: last)
+        var b = beat, words: [String] = [], pending: CGPoint?, pendingName: String?
+        for token in joined.split(separator: " ").map(String.init) {
             let ns = token as NSString
-            var anchor: CGPoint?
+            var anchor: CGPoint?, name: String?
             for m in anchorRegex.matches(in: token, range: NSRange(location: 0, length: ns.length)) {
                 if let x = Double(ns.substring(with: m.range(at: 1))), let y = Double(ns.substring(with: m.range(at: 2))),
                    isPixel(x), isPixel(y) { anchor = CGPoint(x: x, y: y) }
             }
+            for m in refRegex.matches(in: token, range: NSRange(location: 0, length: ns.length)) {
+                let n = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: refSpace, with: " ")
+                    .trimmingCharacters(in: .whitespaces).lowercased()
+                if !n.isEmpty { name = n }
+            }
             var word = anchorRegex.stringByReplacingMatches(in: token, range: NSRange(location: 0, length: ns.length), withTemplate: "")
-            word = unfinishedAnchor.stringByReplacingMatches(in: word, range: NSRange(location: 0, length: (word as NSString).length), withTemplate: "")
+            for r in [unfinishedAnchor, refRegex] {
+                word = r.stringByReplacingMatches(in: word, range: NSRange(location: 0, length: (word as NSString).length), withTemplate: "")
+            }
             if word.isEmpty {
                 pending = anchor ?? pending
+                pendingName = name ?? pendingName
                 continue
             }
             if let p = anchor ?? pending { b.stops.append(Beat.Stop(word: words.count, point: p)) }
-            pending = nil
+            if let n = name ?? pendingName { b.refs.append(Beat.Ref(word: words.count, name: n)) }
+            (pending, pendingName) = (nil, nil)
             words.append(word)
         }
         b.text = words.joined(separator: " ")
         return b
     }
+    private static let refRegex = try! NSRegularExpression(pattern: #"\[=([^\]\n]*)\]"#)
+    private static let unfinishedRef = try! NSRegularExpression(pattern: #"\[=[^\]\n]*$"#)
+    private static let refSpace = "\u{2060}"
+
     private static let anchorRegex = try! NSRegularExpression(pattern: #"\[@\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]"#)
     private static let unfinishedAnchor = try! NSRegularExpression(pattern: #"\[@[^\]\s]*$"#)
+
+    /// A step with no place to ring: a scroll ([STEP:scroll:what to reach]) or typing
+    /// ([STEP:type:the field]). The tag itself comes out of the text like any other.
+    public enum Act: Equatable { case scroll(String?), type(String?) }
+    private static let actRegex = try! NSRegularExpression(pattern: #"\[STEP:\s*(scroll|type)\s*(?::([^\]\n]*))?\]"#, options: [.caseInsensitive])
+
+    public static func act(_ reply: String) -> Act? {
+        let ns = reply as NSString
+        guard let m = actRegex.firstMatch(in: reply, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let what = m.range(at: 2).location == NSNotFound ? "" : ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+        let label = what.isEmpty ? nil : what
+        return ns.substring(with: m.range(at: 1)).lowercased() == "scroll" ? .scroll(label) : .type(label)
+    }
+
+    /// The item to pick from the list a [STEP:pick:x,y,w,h:the list:item] step opens, exactly as
+    /// the list writes it. Nil for a pick with no item (then it's a click on the list).
+    private static let pickRegex = try! NSRegularExpression(
+        pattern: #"\[STEP:\s*pick\s*:[^\]\n:]*:[^\]\n:]*:(?!\s*screen\s*\d+\s*\])([^\]\n:]+?)\s*(?::\s*screen\s*\d+\s*)?\]"#, options: [.caseInsensitive])
+
+    public static func pick(_ reply: String) -> String? {
+        let reply = repaired(reply)
+        let ns = reply as NSString
+        guard let m = pickRegex.firstMatch(in: reply, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let item = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        return item.isEmpty ? nil : item
+    }
 
     private static func tidy(_ s: String) -> String {
         let s = s.replacingOccurrences(of: practiceMark, with: " ")
@@ -436,11 +629,36 @@ public enum TagParser {
             return .open(target, app: parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil)
         }
         var comps = components(body)
-        let segments = comps.count   // a label or a :screenN suffix counts as the second segment
+        var segments = comps.count   // a label or a :screenN suffix counts as the second segment
         let screen = popScreen(&comps)
         guard !comps.isEmpty else { return nil }
+        // [STEP:move:…]: the move comes first. click, double and hover are placed like TARGET
+        // and HOVER; scroll and type have no place, so `act` reads them and the tag just goes.
+        var kind = kind, double: Bool? = nil
+        if kind == "STEP" {
+            switch comps[0].trimmingCharacters(in: .whitespaces).lowercased() {
+            case "click": kind = "TARGET"; double = false
+            case "double": kind = "TARGET"; double = true
+            case "hover": kind = "HOVER"
+            case "pick":
+                // A click on a drop-down, then the item to pick from it: the item is the last
+                // segment, read by `pick`; the step itself is the control.
+                kind = "TARGET"; double = false
+                if comps.count >= 4 { comps.removeLast(); segments -= 1 }   // the move, the box, the label, the item
+            default: return nil
+            }
+            comps.removeFirst()
+            segments -= 1
+            guard !comps.isEmpty else { return nil }
+        }
 
         switch kind {
+        case "SKETCH":
+            // Folded by `foldSketches`: the title, then the piece's program in base64. "+" draws more on the open note.
+            guard comps.count >= 2, let data = Data(base64Encoded: comps[1]), let program = String(data: data, encoding: .utf8),
+                  !program.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let title = comps[0].trimmingCharacters(in: .whitespaces)
+            return .sketch(title: title.isEmpty || title == "+" ? nil : title, program: program, append: title == "+")
         case "SHOWME":
             let pts = comps[0].split(separator: ";").map { numbers(String($0)) }.filter { $0.count == 2 }.map { CGPoint(x: $0[0], y: $0[1]) }
             guard pts.count >= 2 else { return nil }
@@ -455,17 +673,26 @@ public enum TagParser {
             // These need a label segment (it may be empty). A radius that isn't positive
             // counts as none: the step still exists, at the default size.
             let n = numbers(comps[0])
-            guard segments >= 2, n.count == 2 || n.count == 3 else { return nil }
+            guard segments >= 2, n.count >= 2 && n.count <= 4 else { return nil }
+            // A box (top-left, width, height): the ring fits the control Claude saw.
+            if n.count == 4, kind != "QUIZ" {
+                guard n[2] > 0, n[3] > 0 else { return nil }
+                let c = CGPoint(x: n[0] + n[2] / 2, y: n[1] + n[3] / 2), size = CGSize(width: n[2], height: n[3])
+                let l = label(comps.dropFirst()), r = max(n[2], n[3]) / 2
+                return kind == "HOVER" ? .hover(c, radius: r, label: l, screen: screen, box: size)
+                    : .target(c, radius: r, label: l, screen: screen, box: size, double: double)
+            }
+            guard n.count <= 3 else { return nil }
             let r = n.count == 3 && n[2] > 0 ? n[2] : 74   // the radius when none is given
             let p = CGPoint(x: n[0], y: n[1]), l = label(comps.dropFirst())
             if kind == "QUIZ" { return .quiz(p, radius: r, label: l, screen: screen) }
-            return kind == "HOVER" ? .hover(p, radius: r, label: l, screen: screen) : .target(p, radius: r, label: l, screen: screen)
+            return kind == "HOVER" ? .hover(p, radius: r, label: l, screen: screen) : .target(p, radius: r, label: l, screen: screen, double: double)
 
         case "WRITE":
             let n = numbers(comps[0])
             let text = comps.dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespaces)
             guard n.count == 2, !text.isEmpty else { return nil }
-            return .write(CGPoint(x: n[0], y: n[1]), text: String(text.prefix(80)), screen: screen)
+            return .write(CGPoint(x: n[0], y: n[1]), text: String(text.prefix(120)), screen: screen)
 
         case "HIGHLIGHT":
             let n = numbers(comps[0])
@@ -473,8 +700,21 @@ public enum TagParser {
             let rect = CGRect(x: n[0], y: n[1], width: max(1, n[2]), height: max(1, n[3]))
             return .highlight(rect, label: label(comps.dropFirst()), screen: screen)
 
+        case "RING":
+            // A ring given the thing's box, as STEP and HIGHLIGHT take it: the loop hugs the box,
+            // where a circle round anything wide covered what was above and below it too.
+            let n = numbers(comps[0])
+            guard n.count == 4, n[2] > 0, n[3] > 0 else { return nil }
+            return .shape(.circle, Sketch.ring(CGRect(x: n[0], y: n[1], width: n[2], height: n[3])), label: label(comps.dropFirst()), screen: screen)
+
         case "SHAPE":
             guard comps.count >= 2, let shape = ShapeKind(rawValue: comps[0].lowercased()) else { return nil }
+            // A circle written with a box (x,y,w,h) is a ring round that box.
+            if shape == .circle, !comps[1].contains(";") {
+                let n = numbers(comps[1])
+                guard n.count == 4, n[2] > 0, n[3] > 0 else { return nil }
+                return .shape(.circle, Sketch.ring(CGRect(x: n[0], y: n[1], width: n[2], height: n[3])), label: label(comps.dropFirst(2)), screen: screen)
+            }
             let points = comps[1].split(separator: ";").compactMap { pair -> CGPoint? in
                 let n = numbers(String(pair))
                 return n.count == 2 ? CGPoint(x: n[0], y: n[1]) : nil

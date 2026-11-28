@@ -374,7 +374,7 @@ private struct MarkedShot: View {
             let q = p(c)
             ctx.fill(Path(ellipseIn: CGRect(x: q.x - 5, y: q.y - 5, width: 10, height: 10)), with: .color(color))
             labelAt = q
-        case .target(let c, let r, _, _), .hover(let c, let r, _, _), .quiz(let c, let r, _, _):
+        case .target(let c, let r, _, _, _, _), .hover(let c, let r, _, _, _), .quiz(let c, let r, _, _):
             let q = p(c), rr = max(6, r * scale)
             ctx.stroke(Path(ellipseIn: CGRect(x: q.x - rr, y: q.y - rr, width: rr * 2, height: rr * 2)), with: .color(color),
                        style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
@@ -385,9 +385,9 @@ private struct MarkedShot: View {
             ctx.stroke(Path(roundedRect: rect, cornerRadius: 4), with: .color(color), style: line)
             labelAt = rect.origin
         case .write(let at, let text, _):
-            ctx.draw(Text(text).font(.system(size: 14, weight: .semibold)).foregroundColor(color), at: p(at), anchor: .topLeading)
-        case .open, .download:
-            break   // errands aren't drawn
+            ctx.draw(Text(Formula.parts(text).text).font(.system(size: 14, weight: .semibold)).foregroundColor(color), at: p(at), anchor: .topLeading)
+        case .open, .download, .sketch:
+            break   // errands aren't drawn; a sketch goes on the note card, not the screen
         case .demo(let pts, _, _):
             var path = Path()
             path.addLines(pts.map(p))
@@ -396,6 +396,9 @@ private struct MarkedShot: View {
             let q = pts.map(p)
             var path = Path()
             switch kind {
+            case .circle where q.count >= 3:
+                let box = Sketch.ringBox(q) ?? .zero
+                path.addRoundedRect(in: box.insetBy(dx: -3, dy: -3), cornerSize: CGSize(width: min(box.width, box.height) / 2, height: min(box.width, box.height) / 2))
             case .circle where q.count >= 2:
                 let r = hypot(q[1].x - q[0].x, q[1].y - q[0].y)
                 path.addEllipse(in: CGRect(x: q[0].x - r, y: q[0].y - r, width: r * 2, height: r * 2))

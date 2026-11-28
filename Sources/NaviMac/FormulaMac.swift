@@ -12,7 +12,7 @@ extension Formula {
             let prefix = ns.substring(to: m.range.location)
             let piece = ns.substring(with: m.range)
             return Token(text: piece, x: (prefix as NSString).size(withAttributes: attrs).width,
-                         width: (piece as NSString).size(withAttributes: attrs).width)
+                         width: (piece as NSString).size(withAttributes: attrs).width, location: m.range.location)
         }
     }
 

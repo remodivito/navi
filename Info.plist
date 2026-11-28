@@ -15,23 +15,19 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.0</string>
+	<string>0.5.0</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>6</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Navi saves notes you ask it to keep in Notes.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Navi listens while you hold the shortcut so you can ask out loud.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Navi sets reminders you ask for, such as when to practise something again.</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>Navi sets reminders you ask for, such as when to practise something again.</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Navi turns what you say into text on your Mac.</string>
 	<key>NaviReleaseStage</key>
 	<string>beta</string>
 	<key>SUEnableAutomaticChecks</key>

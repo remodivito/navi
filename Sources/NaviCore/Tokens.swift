@@ -136,7 +136,7 @@ public struct Tokens: Codable, Equatable {
     public var motion: Motion
     public var pane: Pane
     public var caption: Caption
-    /// Explanation colours, in order of introduction (3Blue1Brown-style).
+    /// Explanation colours, in the order a reply declares its things (3Blue1Brown-style).
     public var explanation: [Pair]
 
     /// The tokens in use: the shared file, or the built-in values if it can't be read.
@@ -169,6 +169,6 @@ public struct Tokens: Codable, Equatable {
             Pair(dark: Colour(hex: "#58C4DD"), light: Colour(hex: "#1F8FB8")),   // blue
             Pair(dark: Colour(hex: "#F0AC5F"), light: Colour(hex: "#C27A1C")),   // gold
             Pair(dark: Colour(hex: "#FC6255"), light: Colour(hex: "#D9473B")),   // red
-            Pair(dark: Colour(hex: "#83C167"), light: Colour(hex: "#4F8F35")),   // green: only past three things, never in lessons
+            Pair(dark: Colour(hex: "#83C167"), light: Colour(hex: "#4F8F35")),   // green: a fourth thing
         ])
 }

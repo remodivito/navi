@@ -18,11 +18,19 @@ extension ScreenShot: Shell.Screenshot {
     func global(_ pixel: CGPoint) -> CGPoint { globalPoint(pixel) }
     func lightness(near pixel: CGPoint) -> Double { Double(lightness(around: pixel)) }
     func jpeg() -> Data? { Capture.jpeg(image) }
+    func look(longEdge: Int) -> Shell.Look? { Capture.look(of: image, longEdge: longEdge, frame: screen.frame) }
 }
 
 /// Screens through ScreenCaptureKit.
 final class MacScreens: Shell.ScreenSource {
     func captureAll() async throws -> [any Shell.Screenshot] { try await Capture.takeAll() }
+    func look(at screen: ScreenID, longEdge: Int) async -> Shell.Look? {
+        guard let s = Capture.screen(screen) else { return nil }
+        let t0 = Date()
+        let look = await Capture.look(at: s, longEdge: longEdge)
+        trace(String(format: "Look at the screen: %@ (%.0f ms)", look == nil ? "couldn't" : "grabbed", Date().timeIntervalSince(t0) * 1000))
+        return look
+    }
     func screenUnderPointer() -> ScreenID { Capture.displayID(Capture.screenUnderMouse()) }
     func frame(of screen: ScreenID) -> CGRect? { Capture.screen(screen)?.frame }
     func waitForSettle(_ screen: ScreenID, timeout: TimeInterval) async -> Bool {
@@ -52,6 +60,14 @@ extension OverlayManager: Shell.Overlay {
         guard let (v, map) = canvas(screen) else { return }
         v.drawTarget(map(p), radius: radius, label: label, snapped: local(snapped, map), delay: delay, hover: hover)
     }
+    func drawTarget(_ p: CGPoint, radius: CGFloat, label: String?, snapped: CGRect?, verb: String, on screen: ScreenID, delay: TimeInterval) {
+        guard let (v, map) = canvas(screen) else { return }
+        v.drawTarget(map(p), radius: radius, label: label, snapped: local(snapped, map), delay: delay, verb: verb)
+    }
+    func tightenTarget(to outline: CGRect, on screen: ScreenID) {
+        guard let (v, map) = canvas(screen), let lr = local(outline, map) else { return }
+        v.tightenTarget(to: lr)
+    }
     func drawHighlight(_ r: CGRect, label: String?, on screen: ScreenID, delay: TimeInterval) {
         guard let (v, map) = canvas(screen), let lr = local(r, map) else { return }
         v.drawHighlight(lr, label: label, sketchy: sketchy, delay: delay)
@@ -64,13 +80,13 @@ extension OverlayManager: Shell.Overlay {
         guard let (v, map) = canvas(screen) else { return }
         v.drawDemo(points.map(map), label: label, delay: delay)
     }
-    func write(_ text: String, at p: CGPoint, anchor: CGPoint?, on screen: ScreenID, delay: TimeInterval) {
+    func write(_ text: String, colours: [Shell.InkSpan], at p: CGPoint, anchor: CGPoint?, on screen: ScreenID, delay: TimeInterval) {
         guard let (v, map) = canvas(screen) else { return }
-        v.drawWrite(text, at: map(p), anchor: anchor.map(map), delay: delay)
+        v.drawWrite(text, colours: colours.map(OverlayView.Span.init), at: map(p), anchor: anchor.map(map), delay: delay)
     }
-    func transformWrite(at p: CGPoint, to text: String, on screen: ScreenID) -> CGRect? {
+    func transformWrite(at p: CGPoint, to text: String, colours: [Shell.InkSpan], on screen: ScreenID) -> CGRect? {
         guard let s = Capture.screen(screen), let (v, map) = canvas(screen),
-              let line = v.transformWrite(at: map(p), to: text) else { return nil }
+              let line = v.transformWrite(at: map(p), to: text, colours: colours.map(OverlayView.Span.init)) else { return nil }
         return line.offsetBy(dx: s.frame.minX, dy: s.frame.minY)
     }
     func writingWidth(_ text: String) -> CGFloat {
@@ -104,27 +120,15 @@ extension Buddy: Shell.Companion {
 extension Caption: Shell.Caption {
     func show(status: String, at p: CGPoint) { show(status, style: .status, at: p) }
     func read(_ sentence: String, named: [String], at p: CGPoint, near: CGPoint?, wordsPerSecond: Double,
-              colour: Colour?, practice: Bool, stay: Bool, pauses: Set<Int>) {
-        let ink: NSColor? = colour.map(Look.colour)
-        read(sentence, named: named, at: p, near: near, wordsPerSecond: wordsPerSecond, colour: ink,
+              colours: [Int: Colour], practice: Bool, stay: Bool, pauses: Set<Int>) {
+        read(sentence, named: named, at: p, near: near, wordsPerSecond: wordsPerSecond, colours: colours.mapValues(Look.colour),
              practice: practice, stay: stay, pauses: pauses)
     }
-}
-
-extension Caption {
-    func say(_ sentence: String, named: [String], at p: CGPoint, near: CGPoint?, colour: Colour?, practice: Bool, stay: Bool) {
-        let ink: NSColor? = colour.map(Look.colour)
-        say(sentence, named: named, at: p, near: near, colour: ink, practice: practice, stay: stay)
+    func wait(kicker: String, text: String, away: Bool, on screen: ScreenID) {
+        wait(kicker: kicker, text: text, away: away, on: Capture.screen(screen) ?? Capture.screenUnderMouse())
     }
 }
 
-extension Narrator: Shell.Voice {}
-
-extension PauseCard: Shell.PauseCard {
-    func show(kicker: String, text: String, on screen: ScreenID) {
-        show(kicker: kicker, text: text, on: Capture.screen(screen) ?? Capture.screenUnderMouse())
-    }
-}
 
 extension TopicPill: Shell.TopicPill {
     func show(_ topic: String, on screen: ScreenID) {
@@ -145,7 +149,37 @@ final class MacUIReader: Shell.UIReader {
     func context(for app: Shell.AppInfo?) async -> (text: String?, host: String?) {
         let a = running(app)
         let c = await Task.detached { AX.frontContext(for: a) }.value
+        if let pid = app?.pid {
+            Task.detached { AX.warm(pid: pid) }   // ready for marks once Claude replies
+            await MainActor.run { WindowWatch.shared.follow(pid: pid) }
+        }
         return (c.text, c.host)
+    }
+    func menus(for app: Shell.AppInfo?) async -> [MenuKeys.Item]? {
+        guard let pid = app?.pid else { return nil }
+        return await Task.detached { AX.menus(pid: pid) }.value
+    }
+    func menuItem(_ path: [String], depth: Int, app: Shell.AppInfo?) async -> Shell.MenuSpot? {
+        guard let pid = app?.pid else { return nil }
+        return await Task.detached { AX.menuItem(path, depth: depth, pid: pid) }.value
+    }
+    func listItem(_ item: String, near control: CGRect, on screen: ScreenID, app: Shell.AppInfo?) async -> Shell.MenuSpot? {
+        guard let pid = app?.pid else { return nil }
+        let byAX = await Task.detached { AX.listItem(item, near: control, pid: pid) }.value
+        if let f = byAX { return Shell.MenuSpot(frame: f) }
+        // A list the app doesn't expose (Qt's, say): the words on screen. What's read is the
+        // word's own glyphs; the row it sits in runs the list's width, which is the control's.
+        guard let s = Capture.screen(screen), let word = await Capture.find(item, on: s, near: control) else { return nil }
+        let x = min(word.minX, control.minX) - 4, height = max(word.height + 10, 20)
+        return Shell.MenuSpot(frame: CGRect(x: x, y: word.midY - height / 2, width: max(word.maxX, control.maxX) + 4 - x, height: height))
+    }
+    func textLine(_ words: String, near box: CGRect, on screen: ScreenID) async -> CGRect? {
+        guard let s = Capture.screen(screen) else { return nil }
+        return await Capture.line(words, on: s, level: box)
+    }
+    func textLines(across box: CGRect, on screen: ScreenID) async -> [CGRect] {
+        guard let s = Capture.screen(screen) else { return [] }
+        return await Capture.lines(across: box, on: s)
     }
     func snap(_ p: CGPoint, on screen: ScreenID, app: Shell.AppInfo?) async -> CGRect? {
         guard let s = Capture.screen(screen) else { return nil }
@@ -173,6 +207,16 @@ final class MacUIReader: Shell.UIReader {
     func screenShows(_ words: String, on screen: ScreenID) async -> Bool? {
         guard let s = Capture.screen(screen) else { return nil }
         return await Capture.shows(words, on: s)
+    }
+    func windowOver(_ p: CGPoint) -> Tutor.ScreenWindow? {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0   // window bounds use top-left coordinates
+        return Tutor.windowOver(CGPoint(x: p.x, y: top - p.y), in: AppController.onScreenWindows(), ownPID: getpid())
+    }
+    func showing(_ pid: Int32, on screen: ScreenID) -> Bool? {
+        guard let f = Capture.screen(screen)?.frame else { return nil }
+        let top = NSScreen.screens.first?.frame.maxY ?? 0   // window bounds use top-left coordinates
+        let area = CGRect(x: f.minX, y: top - f.maxY, width: f.width, height: f.height)
+        return Tutor.isShowing(pid, within: area, in: AppController.onScreenWindows())
     }
 }
 

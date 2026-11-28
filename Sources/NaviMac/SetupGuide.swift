@@ -1,6 +1,4 @@
 import AppKit
-import AVFoundation
-import Speech
 
 /// Setup, taught the way Navi teaches anything: a caption-style pane docked beside
 /// System Settings, one sentence at a time with the thing to do lit in step green,
@@ -9,14 +7,13 @@ import Speech
 /// where it got to across a reopen (it just asks macOS again).
 final class SetupGuide: NSPanel {
     enum Step: Int, CaseIterable {
-        case clicks, screen, claude, voice
+        case clicks, screen, claude
 
         var title: String {
             switch self {
             case .clicks: "Accessibility"
             case .screen: "Screen Recording"
             case .claude: "Claude"
-            case .voice: "Microphone · optional"
             }
         }
         var permission: OnboardingWindow.Permission? {
@@ -24,7 +21,6 @@ final class SetupGuide: NSPanel {
             case .clicks: OnboardingWindow.permissions.first { $0.pane == "Privacy_Accessibility" }
             case .screen: OnboardingWindow.permissions.first { $0.pane == "Privacy_ScreenCapture" }
             case .claude: nil
-            case .voice: OnboardingWindow.permissions.first { $0.pane == "Privacy_Microphone" }
             }
         }
         /// Asking and being told, for the step's sentence: (before the lit words, lit, after).
@@ -33,7 +29,6 @@ final class SetupGuide: NSPanel {
             case .clicks: ("First, switch me on in ", "Accessibility", ", so I notice your clicks in lessons.")
             case .screen: ("Now drag me into ", "Screen Recording", " and switch me on, so I can see what you see.")
             case .claude: ("Let's connect ", "Claude", ": your Claude Code sign-in, or an API key.")
-            case .voice: ("Want to talk to me too? Turn on the ", "Microphone", ", or skip it for now.")
             }
         }
         var done: String {
@@ -41,7 +36,6 @@ final class SetupGuide: NSPanel {
             case .clicks: "Clicks: on."
             case .screen: "I can see your screen now."
             case .claude: "Claude is connected."
-            case .voice: "I can hear you now."
             }
         }
         static let required: [Step] = [.clicks, .screen, .claude]
@@ -55,7 +49,6 @@ final class SetupGuide: NSPanel {
     var marks: ((_ ring: NSRect?, _ arrow: (NSPoint, NSPoint)?, _ note: String?) -> Void)?
 
     private var current: Step?
-    private var skippedVoice = false
     private var dropped = false
     private var ringed = false
     private var looks = 0
@@ -209,10 +202,9 @@ final class SetupGuide: NSPanel {
         }
     }
 
-    /// The first step still to do (the optional voice step last, once, unless skipped).
+    /// The first step still to do.
     private func next() -> Step? {
-        if let s = Step.required.first(where: { !Self.isDone($0) }) { return s }
-        return !skippedVoice && !Self.isDone(.voice) ? .voice : nil
+        Step.required.first(where: { !Self.isDone($0) })
     }
 
     private func move() {
@@ -227,7 +219,7 @@ final class SetupGuide: NSPanel {
         DragTile.hide()
         for step in Step.allCases {
             guard let row = rows[step] else { continue }
-            let done = Self.isDone(step) || (step == .voice && skippedVoice)
+            let done = Self.isDone(step)
             if done { if case .done = row.mark.state {} else { row.mark.state = .done(animated: true) } }
             else { row.mark.state = step == current ? .now : .waiting }
             row.label.textColor = step == current ? Look.warmWhite : done ? Look.softText : Look.faintText
@@ -238,10 +230,10 @@ final class SetupGuide: NSPanel {
         }
         guard let step = current else { return finish() }
         let n = (Step.required.firstIndex(of: step) ?? Step.required.count - 1) + 1
-        kicker.attributedStringValue = Self.kick(step == .voice ? "SETTING UP · LAST ONE" : "SETTING UP · \(n) OF \(Step.required.count)")
+        kicker.attributedStringValue = Self.kick("SETTING UP · \(n) OF \(Step.required.count)")
         say(step.ask)
-        later.title = step == .voice ? "Skip" : "Later"
-        main.title = step == .claude ? (Self.oneClickClaude ? "Connect Claude" : "Choose…") : step == .voice ? "Turn on" : "Open Settings"
+        later.title = "Later"
+        main.title = step == .claude ? (Self.oneClickClaude ? "Connect Claude" : "Choose…") : "Open Settings"
         if step == .claude, claudeChecking { main.title = "Checking…" }
         if step == .claude, Self.oneClickClaude, !claudeChecking {
             say(("Let's connect ", "Claude", ". I'll install what's needed, then your browser opens so you can sign in."))
@@ -358,9 +350,6 @@ final class SetupGuide: NSPanel {
                     self.move()
                 }
             })
-        case .voice:
-            NSApp.activate(ignoringOtherApps: true)
-            OnboardingWindow.permissions.filter { $0.pane == "Privacy_Microphone" || $0.pane == "Privacy_SpeechRecognition" }.forEach { $0.ask() }
         default:
             guard let p = step.permission else { return }
             // From a click, with Navi in front: macOS only shows its prompt then.
@@ -373,7 +362,6 @@ final class SetupGuide: NSPanel {
     }
 
     @objc private func laterPressed() {
-        if current == .voice { skippedVoice = true; return move() }
         timer?.invalidate()
         marks?(nil, nil, nil)
         light?(nil)

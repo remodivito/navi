@@ -4,8 +4,8 @@ import FoundationNetworking   // URLSession and URLRequest live here on Linux
 #endif
 
 /// Direct Messages API backend, with the key saved in the Keychain (or
-/// ANTHROPIC_API_KEY when none is saved). Streams, and keeps
-/// the full assistant content (thinking blocks included). Screenshots from
+/// ANTHROPIC_API_KEY when none is saved). Streams, and keeps each reply
+/// without its thinking (see `kept`). Screenshots from
 /// earlier turns are swapped for a short note before each request, and only
 /// the last few exchanges are sent, so only the newest screen is in context.
 public final class APIBackend: ChatBackend {
@@ -32,6 +32,16 @@ public final class APIBackend: ChatBackend {
             }
             return out
         }
+    }
+
+    /// A reply as it is kept for later turns: everything but its thinking. A thinking block is
+    /// signed against the exact conversation before it, and `pruned` changes that conversation
+    /// on every later request (old screenshots become a note, old exchanges fall away), so a
+    /// kept block could never be sent back: the API answers 400 "bound to a different
+    /// conversation" (seen 2026-11 on a follow-up straight after a thinking reply). Left out
+    /// here, once, so a turn is resent the same way every time.
+    public static func kept(_ blocks: [[String: Any]]) -> [[String: Any]] {
+        blocks.filter { !["thinking", "redacted_thinking"].contains($0["type"] as? String ?? "") }
     }
 
     public func send(_ content: [[String: Any]], onText: @escaping (String) -> Void) async throws -> String {
@@ -162,7 +172,7 @@ public final class APIBackend: ChatBackend {
         guard !text.isEmpty else { throw ClaudeError.empty }
         stats.total = Date().timeIntervalSince(started)
         lastStats = stats
-        let assistant = blocks.keys.sorted().compactMap { blocks[$0] }
+        let assistant = Self.kept(blocks.keys.sorted().compactMap { blocks[$0] })
         messages = history + [["role": "assistant", "content": assistant]]
         return text
     }
