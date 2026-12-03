@@ -1,7 +1,8 @@
 import Foundation
 
 public enum Backend: String {
-    case cli, api
+    /// Claude Code, an Anthropic API key, or Google's Antigravity CLI on a Google AI plan.
+    case cli, api, antigravity
 }
 
 /// UserDefaults-backed preferences, edited from the menu bar.
@@ -71,9 +72,38 @@ public final class Settings {
     public var backendChosen: Bool { get { d.bool(forKey: "backendChosen") } set { d.set(newValue, forKey: "backendChosen") } }
     /// A `claude` the user located by hand; "" means search for it.
     public var claudePath: String { get { d.string(forKey: "claudePath") ?? "" } set { d.set(newValue, forKey: "claudePath") } }
-    /// "" means the backend's default (Claude Code's own setting, or Opus 5.5 for the API).
+    /// A Claude family ("opus"), or "" for the backend's default (Claude Code's own setting, or
+    /// Opus for the API). Never a version: see `ClaudeModels`.
     public var model: String { get { d.string(forKey: "model") ?? "" } set { d.set(newValue, forKey: "model") } }
+    /// The models Anthropic last listed for the API key (`ClaudeModels.parse`), newest first.
+    /// Empty until a key has been checked. Names only, nothing secret.
+    public var claudeModels: [ClaudeModels.Model] {
+        get { d.data(forKey: "claudeModels").flatMap { try? JSONDecoder().decode([ClaudeModels.Model].self, from: $0) } ?? [] }
+        set { d.set(try? JSONEncoder().encode(newValue), forKey: "claudeModels") }
+    }
+    /// The model each Claude choice last answered as, by `ClaudeModels.key`: learned from Claude's
+    /// own replies, so Settings can show "Opus 5.5" without Navi holding a version.
+    public var claudeAnswered: [String: String] {
+        get { d.dictionary(forKey: "claudeAnswered") as? [String: String] ?? [:] }
+        set { d.set(newValue, forKey: "claudeAnswered") }
+    }
+    /// A reply named its model: remember it for the choice in use.
+    public func noteAnswered(as id: String, backend: Backend) {
+        let k = ClaudeModels.key(backend, model)
+        guard !id.isEmpty, claudeAnswered[k] != id else { return }
+        claudeAnswered[k] = id
+    }
     public var effort: String { get { d.string(forKey: "effort") ?? "medium" } set { d.set(newValue, forKey: "effort") } }
+    /// The Antigravity model's slug (from `agy models`); "" leaves it to Antigravity's own default.
+    /// Only the user chooses it, as with Claude's: Navi names no model of its own, so there is
+    /// nothing to keep right as Google's list changes.
+    public var antigravityModel: String { get { d.string(forKey: "antigravityModel") ?? "" } set { d.set(newValue, forKey: "antigravityModel") } }
+    /// Conversations Navi started through `agy` that may still be in agy's history: each is
+    /// deleted there once it's over (`AntigravityBackend.sweep`), and stays listed until that worked.
+    public var antigravityConversations: [String] {
+        get { d.stringArray(forKey: "antigravityConversations") ?? [] }
+        set { d.set(newValue, forKey: "antigravityConversations") }
+    }
 
     public var sketch: Bool { get { d.bool(forKey: "sketch") } set { d.set(newValue, forKey: "sketch") } }
     public var snap: Bool { get { d.bool(forKey: "snap") } set { d.set(newValue, forKey: "snap") } }

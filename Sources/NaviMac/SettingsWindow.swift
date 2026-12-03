@@ -26,6 +26,30 @@ final class SettingsWindow: NSWindow {
     /// Deferred: a control asking for it is still mid-click, and mustn't be torn down under itself.
     static func refresh() { DispatchQueue.main.async { shown?.rebuild() } }
 
+    /// The connection reported something: rebuild only if the card would read differently.
+    /// Navi coming forward re-checks every connection, and each check reports when it starts
+    /// and ends whether or not anything changed, so a click on this window used to tear the
+    /// page down and lay it out again up to three times (seen 2026-12-03, as the page juggling).
+    static func connectionChanged() {
+        DispatchQueue.main.async {
+            guard let w = shown, w.isVisible, w.connectionShown != connectionLooks() else { return }
+            w.rebuild()
+        }
+    }
+
+    /// Everything the connection card draws from, as one string.
+    private static func connectionLooks() -> String {
+        let s = Settings.shared
+        return MainActor.assumeIsolated {
+            let c = Connection.shared
+            return [s.backend.rawValue, c.statusLine, c.activeProblem.map { "\($0)" } ?? "",
+                    c.antigravityModels.map(\.slug).joined(separator: ","),
+                    ClaudeModels.menu(backend: s.backend, choice: s.model, listed: s.claudeModels, answered: s.claudeAnswered).titles.joined(separator: ","),
+                    Keychain.claudeToken == nil ? "no token" : "token"].joined(separator: "|")
+        }
+    }
+    private var connectionShown = ""
+
     private init(app: AppController) {
         self.app = app
         super.init(contentRect: NSRect(x: 0, y: 0, width: 520, height: 680), styleMask: [.titled, .closable, .fullSizeContentView],
@@ -63,6 +87,7 @@ final class SettingsWindow: NSWindow {
 
     private func rebuild() {
         guard let app else { return }
+        connectionShown = Self.connectionLooks()
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let s = Settings.shared
         stack.addArrangedSubview(header())
@@ -71,22 +96,38 @@ final class SettingsWindow: NSWindow {
         let c = MainActor.assumeIsolated { Connection.shared }
         let problem = MainActor.assumeIsolated { c.activeProblem }
         let status = MainActor.assumeIsolated { c.statusLine }
-        stack.addArrangedSubview(card("CLAUDE", lit: true, [
-            row(s.backend == .cli ? "Claude Code" : "Anthropic API key", detail: status,
+        let order: [Backend] = [.cli, .api, .antigravity]
+        let names: [Backend: String] = [.cli: "Claude Code", .api: "Anthropic API key", .antigravity: "Google Antigravity"]
+        var connection: [NSView] = [
+            row(names[s.backend] ?? "", detail: status,
                 control: problem == nil ? chip("Connected") : button("Fix…") { app.showConnection() }),
-            row("Connect with", control: popup(["Claude Code", "API key"], selected: s.backend == .cli ? 0 : 1) { i in
-                app.setBackend(i == 0 ? .cli : .api); Self.refresh()
+            row("Connect with", control: popup(["Claude Code", "API key", "Antigravity"], selected: order.firstIndex(of: s.backend) ?? 0) { i in
+                app.setBackend(order[i]); Self.refresh()
             }),
-            row("Model", control: popup(["Default", "Opus", "Sonnet", "Haiku"],
-                                        selected: ["", "opus", "sonnet", "haiku"].firstIndex(of: s.model) ?? 0) { i in
-                app.setModel(["", "opus", "sonnet", "haiku"][i])
-            }),
-            row("Thinking", detail: "More is slower, and a little better", control: popup(["Low", "Medium", "High"],
-                selected: ["low", "medium", "high"].firstIndex(of: s.effort) ?? 1) { i in app.setEffort(["low", "medium", "high"][i]) }),
-            row("Navi's own sign-in", detail: "Kept in your Keychain, so Navi stays signed in",
-                control: Keychain.claudeToken == nil ? button("Set up…") { app.keepSignedIn() } : button("Remove…") { app.removeOwnSignIn(); Self.refresh() }),
-            row("Connection details", control: button("Open…") { app.showConnection() }),
-        ]))
+        ]
+        if s.backend == .antigravity {
+            // The plan's own list, as `agy models` gives it (each entry is a model at one thinking level);
+            // a saved choice shows even before the list has loaded.
+            let listed = MainActor.assumeIsolated { c.antigravityModels }
+            var slugs = [""] + listed.map(\.slug), titles = ["Default"] + listed.map(\.name)
+            if !s.antigravityModel.isEmpty, !slugs.contains(s.antigravityModel) { slugs.append(s.antigravityModel); titles.append(s.antigravityModel) }
+            let choices = slugs
+            connection.append(row("Model", detail: listed.isEmpty ? "Your plan's models show once Antigravity has answered" : "Default is Antigravity's own. A lower level in brackets answers faster",
+                                  control: popup(titles, selected: slugs.firstIndex(of: s.antigravityModel) ?? 0) { i in app.setAntigravityModel(choices[i]) }))
+        } else {
+            // Families, never versions: the number beside one is what Anthropic's list (an API key)
+            // or Claude's last reply (a plan) says it is, so a new model needs no new Navi.
+            let menu = ClaudeModels.menu(backend: s.backend, choice: s.model, listed: s.claudeModels, answered: s.claudeAnswered)
+            connection.append(row("Model", detail: menu.detail, control: popup(menu.titles, selected: menu.selected) { i in
+                app.setModel(menu.values[i]); Self.refresh()
+            }))
+            connection.append(row("Thinking", detail: "More is slower, and a little better", control: popup(["Low", "Medium", "High"],
+                selected: ["low", "medium", "high"].firstIndex(of: s.effort) ?? 1) { i in app.setEffort(["low", "medium", "high"][i]) }))
+            connection.append(row("Navi's own sign-in", detail: "Kept in your Keychain, so Navi stays signed in",
+                control: Keychain.claudeToken == nil ? button("Set up…") { app.keepSignedIn() } : button("Remove…") { app.removeOwnSignIn(); Self.refresh() }))
+        }
+        connection.append(row("Connection details", control: button("Open…") { app.showConnection() }))
+        stack.addArrangedSubview(card(s.backend == .antigravity ? "ANTIGRAVITY" : "CLAUDE", lit: true, connection))
 
         // Asking: the shortcut and the typing key.
         let trigger = TapTrigger.Mode(rawValue: s.typeTrigger) ?? .rightOption

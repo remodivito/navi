@@ -20,11 +20,19 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private let cli = CLIBackend()
     private let api = APIBackend()
+    private let antigravity = AntigravityBackend()
     /// What each turn carries: fresh for a new topic, a recap and the newest screen otherwise.
     private let conversation = Conversation()
     /// Set by the test harness to play a canned reply instead of calling Claude.
     var fake: ChatBackend?
-    private var backend: ChatBackend { fake ?? (settings.backend == .api ? api : cli) }
+    private var backend: ChatBackend {
+        if let fake { return fake }
+        switch settings.backend {
+        case .cli: return cli
+        case .api: return api
+        case .antigravity: return antigravity
+        }
+    }
 
     private var hotkey: Hotkey?
     private var escKey: Hotkey?
@@ -361,7 +369,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         // together can race to refresh the shared Claude Code sign-in and lose it.
         let scripted = CommandLine.arguments.contains { $0.hasPrefix("--demo-") || ["--gallery", "--stress", "--fake-reply"].contains($0) }
         if settings.backend == .cli, fake == nil, !scripted { cli.prewarm() }
-        Connection.shared.onChange.append { [weak self] in self?.menuBar.updateIcon(); SettingsWindow.refresh() }
+        if settings.backend == .antigravity, fake == nil, !scripted { antigravity.prewarm() }
+        Connection.shared.onChange.append { [weak self] in self?.menuBar.updateIcon(); SettingsWindow.connectionChanged() }
         MainActor.assumeIsolated { Connection.shared.refresh() }
         trace("Launch \(Bundle.main.bundlePath) pid \(getpid())")
         // A public build keeps no screenshots: the app, started as the app, clears any a dev build left.
@@ -379,6 +388,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         cli.shutdown()
+        antigravity.shutdown()
     }
 
     private let tapTrigger = TapTrigger()
@@ -1112,7 +1122,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         // The answer in flight stops too, whichever backend: otherwise its reply re-creates
         // the lesson and re-arms a step in the "fresh" conversation.
         reset()
-        cli.reset()
+        // Only the connection in use: resetting another would start its process for nothing.
+        if settings.backend == .antigravity { antigravity.reset() } else { cli.reset() }
         api.reset()
         conversation.reset()
         engine.endLesson(clear: true)
@@ -1124,11 +1135,30 @@ final class AppController: NSObject, NSApplicationDelegate {
     func setBackend(_ b: Backend) {
         MainActor.assumeIsolated { Connection.shared.choose(b) }
         if b == .cli { cli.prewarm() }
+        // Antigravity's processes run only while it is the connection: nothing of it lingers after a switch.
+        if b == .antigravity { antigravity.prewarm() } else { antigravity.shutdown() }
+    }
+
+    /// The Antigravity model ("" for its own default).
+    func setAntigravityModel(_ slug: String) {
+        settings.antigravityModel = slug
+        newConversation()
+        SettingsWindow.refresh()
     }
 
     /// Coming back from Terminal after `claude auth login`, for instance.
     func applicationDidBecomeActive(_ note: Notification) {
         MainActor.assumeIsolated { Connection.shared.refresh() }
+    }
+
+    /// Navi opened while it is already running (Spotlight, Finder, Launchpad): show Settings, or
+    /// the setup guide while setup isn't finished. On a full menu bar Navi's icon can sit wholly
+    /// behind the screen's notch (seen 2026-12-01), and this is then the only way in.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let setup = !settings.onboarded || !AX.trusted || !CGPreflightScreenCaptureAccess()
+        trace("Opened again while running: showing \(setup ? "the setup guide" : "Settings").")
+        if setup { showSetup() } else { SettingsWindow.show(app: self) }
+        return false
     }
 
     func setModel(_ m: String) {

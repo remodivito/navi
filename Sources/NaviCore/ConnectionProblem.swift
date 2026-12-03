@@ -7,6 +7,8 @@ public enum ConnectionProblem: Equatable {
     /// The plan's usage limit; the reset time as the CLI gave it, when it did.
     case planLimit(String?)
     case noKey, keyRejected, keyForbidden, noCredit, unreachable, busy
+    /// Google's Antigravity CLI: not installed, not signed in, or the Google AI plan used up.
+    case antigravityMissing, antigravitySignIn, antigravityLimit
     case other(String)
 
     public var sentence: String {
@@ -23,6 +25,9 @@ public enum ConnectionProblem: Equatable {
         case .noCredit: return "Your Anthropic account is out of credit."
         case .unreachable: return "Couldn't reach Anthropic just now."
         case .busy: return "Claude is busy right now. Try again in a moment."
+        case .antigravityMissing: return "Antigravity's command-line tool (agy) isn't installed on this \(Platform.current.computer)."
+        case .antigravitySignIn: return "Antigravity isn't signed in. Run agy once in Terminal and sign in with Google."
+        case .antigravityLimit: return "You've reached your Google AI plan's limit for now."
         case .other(let msg): return String(msg.prefix(300))
         }
     }
@@ -30,7 +35,8 @@ public enum ConnectionProblem: Equatable {
     /// What Navi says in the caption when an ask fails for this reason.
     public var spoken: String {
         switch self {
-        case .planLimit, .busy, .unreachable, .other: return sentence
+        case .planLimit, .busy, .unreachable, .other, .antigravityLimit: return sentence
+        case .antigravityMissing, .antigravitySignIn: return "I can't reach Antigravity. " + sentence + " It's in Settings."
         default: return "I can't reach Claude. " + sentence + " It's in Settings."
         }
     }
@@ -78,6 +84,9 @@ public enum ConnectionProblem: Equatable {
         case ClaudeCLIError.failed(let m), ClaudeCLIError.exited(let m):
             guard let p = ConnectionProblem(cliText: m) else { return nil }
             self = p
+        case AntigravityError.notInstalled: self = .antigravityMissing
+        case AntigravityError.signedOut: self = .antigravitySignIn
+        case AntigravityError.limit: self = .antigravityLimit
         case ClaudeError.noKey: self = .noKey
         // The API can fail mid-stream, most often with an overload.
         case ClaudeError.stream(let m):

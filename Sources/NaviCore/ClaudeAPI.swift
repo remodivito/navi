@@ -10,7 +10,6 @@ import FoundationNetworking   // URLSession and URLRequest live here on Linux
 /// the last few exchanges are sent, so only the newest screen is in context.
 public final class APIBackend: ChatBackend {
     public init() {}
-    public static let defaultModel = "claude-opus-5-5"
     /// Earlier exchanges (user + assistant message pairs) sent with each turn.
     public static let keepExchanges = 4
     private var messages: [[String: Any]] = []
@@ -63,7 +62,7 @@ public final class APIBackend: ChatBackend {
         let settings = Settings.shared
         let history = Self.pruned(messages) + [["role": "user", "content": content]]
         let body: [String: Any] = [
-            "model": settings.model.isEmpty ? Self.defaultModel : Self.apiModel(settings.model),
+            "model": ClaudeModels.apiModel(settings.model, list: settings.claudeModels),
             "max_tokens": 16000,
             "stream": true,
             "output_config": ["effort": settings.effort],
@@ -104,7 +103,10 @@ public final class APIBackend: ChatBackend {
             else { continue }
             switch event["type"] as? String {
             case "message_start":
-                if let m = (event["message"] as? [String: Any])?["model"] as? String { trace("API model: \(m)") }
+                if let m = (event["message"] as? [String: Any])?["model"] as? String {
+                    trace("API model: \(m)")
+                    settings.noteAnswered(as: m, backend: .api)
+                }
                 stats = TurnStats(usage: (event["message"] as? [String: Any])?["usage"] as? [String: Any])
             case "content_block_start":
                 if let i = event["index"] as? Int, let block = event["content_block"] as? [String: Any] {
@@ -198,15 +200,5 @@ public final class APIBackend: ChatBackend {
         }
         return (stream, status)
         #endif
-    }
-
-    /// Menu choices are Claude Code aliases; map them for the raw API.
-    private static func apiModel(_ alias: String) -> String {
-        switch alias {
-        case "opus": return "claude-opus-5-5"
-        case "sonnet": return "claude-sonnet-5-5"
-        case "haiku": return "claude-haiku-5-5"
-        default: return alias
-        }
     }
 }

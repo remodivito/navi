@@ -20,6 +20,16 @@ final class ConnectionSection: NSStackView {
 
     private let cliRow = Row(name: "Claude Code", backend: .cli)
     private let keyRow = Row(name: "Anthropic API key", backend: .api)
+    private let agyRow = Row(name: "Google Antigravity", backend: .antigravity)
+    /// The order of the rows' tags.
+    fileprivate static let backends: [Backend] = [.cli, .api, .antigravity]
+
+    // Antigravity's next step. Navi never signs in for the user: `agy` does that itself, in Terminal.
+    private let agyStep = NSStackView()
+    private let agyHint = ConnectionSection.label("", size: 12, color: Look.faintText)
+    private lazy var getAgy = InkButton("Get Antigravity", target: self, action: #selector(openAntigravityInstall))
+    private lazy var agyTerminal = InkButton("Open Terminal", target: self, action: #selector(openTerminalApp))
+    private lazy var checkAgy = InkButton("Check again", target: self, action: #selector(recheckAntigravity))
 
     // Claude Code's next step.
     private let cliStep = NSStackView()
@@ -58,7 +68,7 @@ final class ConnectionSection: NSStackView {
         addArrangedSubview(Self.sectionLabel("CONNECT TO CLAUDE"))
         setCustomSpacing(14, after: arrangedSubviews.last!)
 
-        for row in [cliRow, keyRow] {
+        for row in [cliRow, keyRow, agyRow] {
             row.radio.target = self
             row.radio.action = #selector(choose(_:))
             row.use.target = self
@@ -108,6 +118,22 @@ final class ConnectionSection: NSStackView {
         keySaved.addArrangedSubview(replaceKey)
         keySaved.addArrangedSubview(removeKey)
         addArrangedSubview(keySaved)
+        setCustomSpacing(24, after: keySaved)
+
+        addArrangedSubview(Self.sectionLabel("OR A GOOGLE AI PLAN"))
+        setCustomSpacing(14, after: arrangedSubviews.last!)
+        addArrangedSubview(agyRow)
+        setCustomSpacing(10, after: agyRow)
+        agyStep.orientation = .vertical
+        agyStep.alignment = .leading
+        agyStep.spacing = 8
+        agyStep.edgeInsets = NSEdgeInsets(top: 0, left: Self.indent, bottom: 0, right: 0)
+        let agyButtons = NSStackView(views: [getAgy, agyTerminal, checkAgy])
+        agyButtons.spacing = 8
+        agyStep.addArrangedSubview(agyButtons)
+        agyHint.preferredMaxLayoutWidth = 420
+        agyStep.addArrangedSubview(agyHint)
+        addArrangedSubview(agyStep)
 
         MainActor.assumeIsolated {
             Connection.shared.onChange.append { [weak self] in self?.update() }
@@ -219,7 +245,54 @@ final class ConnectionSection: NSStackView {
         checkKey.isEnabled = !checking
         keyField.isEnabled = !checking
 
-        if wasHidden != (cliStep.isHidden, keyStep.isHidden, keySaved.isHidden, keyError.isHidden) { onResize?() }
+        // Google Antigravity.
+        let agyBefore = [getAgy, agyTerminal, checkAgy].map { $0.isHidden ? "0" : "1" }.joined() + agyHint.stringValue
+        var agyText: String, agyIcon: Icon, agyReady = false
+        [getAgy, agyTerminal, checkAgy].forEach { $0.isHidden = true }
+        var agyNote = "What you ask, and the screenshot with it, then go to Google instead of Anthropic. On a personal Google account, "
+            + "Google may use them to improve its models unless Telemetry is off in Antigravity, and Antigravity keeps its own record "
+            + "of the conversations on this Mac."
+        if c.checkingAntigravity {
+            (agyText, agyIcon) = ("Asking Antigravity whether it's signed in…", .checking)
+        } else {
+            switch c.antigravity {
+            case .missing:
+                (agyText, agyIcon) = ("Use your Google AI plan through Google's Antigravity command-line tool (agy). It isn't on this Mac yet.", .none)
+                getAgy.isHidden = false
+                checkAgy.isHidden = false
+            case .installed(let version):
+                agyReady = true
+                (agyText, agyIcon) = ("Found agy\(version.isEmpty ? "" : " " + version). Use your Google AI plan through it.", .none)
+            case .ready:
+                agyReady = true
+                (agyText, agyIcon) = (chosen == .antigravity ? "Using your Google AI plan through Antigravity." : "Signed in. Not in use.", .ready)
+                checkAgy.isHidden = false
+                if chosen == .antigravity { agyNote = "Questions and screenshots go to Google while this is in use." }
+            case .problem(let p, _):
+                (agyText, agyIcon) = (p.sentence, p == .antigravitySignIn ? .needsYou : .problem)
+                agyTerminal.isHidden = p != .antigravitySignIn
+                checkAgy.isHidden = false
+                if p == .antigravitySignIn { agyNote = "Navi doesn't sign in for you: run agy in Terminal, sign in with Google there, then come back and check again." }
+            }
+        }
+        // A failure seen on a real ask (the plan's limit, a sign-in that lapsed).
+        if agyReady, !c.checkingAntigravity, let p = c.problem(for: .antigravity) {
+            (agyText, agyIcon) = (p.sentence, .problem)
+            checkAgy.isHidden = false
+        }
+        agyRow.set(detail: agyText, icon: agyIcon, chosen: chosen == .antigravity, canUse: agyReady)
+        agyHint.stringValue = agyNote
+        let agyAfter = [getAgy, agyTerminal, checkAgy].map { $0.isHidden ? "0" : "1" }.joined() + agyHint.stringValue
+
+        if wasHidden != (cliStep.isHidden, keyStep.isHidden, keySaved.isHidden, keyError.isHidden) || agyBefore != agyAfter { onResize?() }
+    }
+
+    @objc private func openAntigravityInstall() {
+        NSWorkspace.shared.open(URL(string: Antigravity.installURL)!)
+    }
+
+    @objc private func recheckAntigravity() {
+        MainActor.assumeIsolated { Connection.shared.checkAntigravity(signIn: true) }
     }
 
     /// The one button, its words while it works, and Terminal one link away.
@@ -268,7 +341,7 @@ final class ConnectionSection: NSStackView {
     }
 
     @objc private func choose(_ sender: NSButton) {
-        let b: Backend = sender.tag == 1 ? .api : .cli
+        let b = Self.backends[min(max(sender.tag, 0), Self.backends.count - 1)]
         onChoose?(b)
         update()
     }
@@ -375,7 +448,7 @@ final class ConnectionSection: NSStackView {
             spacing = 14
             radio.isBordered = false
             radio.imagePosition = .imageOnly
-            radio.tag = backend == .api ? 1 : 0
+            radio.tag = ConnectionSection.backends.firstIndex(of: backend) ?? 0
             radio.symbolConfiguration = .init(pointSize: 15, weight: .regular)
             radio.widthAnchor.constraint(equalToConstant: 24).isActive = true
             use.tag = radio.tag

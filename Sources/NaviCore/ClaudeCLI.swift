@@ -51,6 +51,8 @@ public final class CLIBackend: ChatBackend {
     private var turnAt = Date.distantPast
     private var firstTextAt: Date?
     private var firstTagAt: Date?
+    /// The model the turn's reply came from, as its `assistant` message names it.
+    private var answeredAs: String?
 
     public static func executable() -> String? { ClaudeAccess.executable() }
 
@@ -389,6 +391,8 @@ public final class CLIBackend: ChatBackend {
             // What a look was for and where (the pattern and folder, never what it found): a search
             // across the whole home folder took 20 to 57 s, and the log couldn't say which (2026-11-19).
             guard let message = obj["message"] as? [String: Any], let blocks = message["content"] as? [[String: Any]] else { return }
+            // The model that wrote this, in Claude Code's own words: what the family asked for resolved to.
+            if let m = message["model"] as? String, !m.hasPrefix("<") { answeredAs = m }
             for b in blocks where (b["type"] as? String)?.hasSuffix("tool_use") == true {
                 let input = b["input"] as? [String: Any] ?? [:]
                 let what = ["pattern", "path", "file_path", "query"].compactMap { k in (input[k] as? String).map { "\(k) \($0.prefix(120))" } }
@@ -402,7 +406,11 @@ public final class CLIBackend: ChatBackend {
         case "result":
             let total = Date().timeIntervalSince(turnAt) * 1000
             let dur = obj["duration_ms"] as? Double ?? 0, api = obj["duration_api_ms"] as? Double ?? 0
-            let model = (obj["modelUsage"] as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "?"
+            let used = (obj["modelUsage"] as? [String: Any])?.keys.sorted() ?? []
+            let model = used.isEmpty ? "?" : used.joined(separator: ",")
+            // Remembered for Settings' Model menu: the reply's own model, else the only one the turn used.
+            if let m = answeredAs ?? (used.count == 1 ? used.first : nil) { Settings.shared.noteAnswered(as: m, backend: .cli) }
+            answeredAs = nil
             Timing.log(String(format: "result +%.0fms (CLI duration %.0fms = API %.0fms + CLI overhead %.0fms) ",
                               total, dur, api, dur - api) + model)
             var stats = TurnStats(usage: obj["usage"] as? [String: Any])

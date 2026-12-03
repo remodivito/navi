@@ -85,6 +85,53 @@ if let i = CommandLine.arguments.firstIndex(of: "--colour-check"), CommandLine.a
     }
     RunLoop.main.run()
 }
+if let i = CommandLine.arguments.firstIndex(of: "--antigravity-try"), CommandLine.arguments.count > i + 2 {
+    // Debug: `--antigravity-try <picture|-> "<question>" [<picture|-> "<question>" …]`. Each pair is one
+    // turn of one conversation through the real Antigravity backend (it uses the Google AI plan);
+    // "-" sends no picture. Prints each reply, its tokens and timing, then what is left in agy's folder.
+    Task { @MainActor in
+        let backend = AntigravityBackend()
+        var rest = Array(CommandLine.arguments[(i + 1)...])
+        // `--model <slug>` first, for this run only.
+        let saved = Settings.shared.antigravityModel
+        if rest.first == "--model", rest.count >= 2 { Settings.shared.antigravityModel = rest[1]; rest.removeFirst(2) }
+        defer { Settings.shared.antigravityModel = saved }
+        while rest.count >= 2 {
+            let (path, question) = (rest[0], rest[1])
+            rest.removeFirst(2)
+            var content: [[String: Any]] = []
+            if path != "-" {
+                guard let data = FileManager.default.contents(atPath: path) else { print("No picture at \(path)"); exit(1) }
+                let kind = path.lowercased().hasSuffix(".png") ? "image/png" : "image/jpeg"
+                // The label a real turn carries: which screen, and its size in pixels.
+                let size = NSBitmapImageRep(data: data).map { "\($0.pixelsWide)×\($0.pixelsHigh) px" } ?? "size unknown"
+                content.append(Prompt.text(Prompt.label(index: 1, hasCursor: true, of: 1) + ": " + size))
+                content.append(["type": "image", "source": ["type": "base64", "media_type": kind, "data": data.base64EncodedString()]])
+            }
+            content.append(Prompt.text(question))
+            let t0 = Date()
+            do {
+                let reply = try await backend.send(content) { _ in }
+                print("Q: \(question)\nA: \(reply.trimmingCharacters(in: .whitespacesAndNewlines))")
+                print(String(format: "   %.1f s; ", Date().timeIntervalSince(t0)) + (backend.lastStats?.summary ?? "no stats"))
+            } catch {
+                print("Q: \(question)\nFAILED: \(error.localizedDescription) [\(error)]")
+            }
+        }
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: AntigravityBackend.folder.path)) ?? []).filter { $0.hasPrefix("screen-") }
+        print("Screenshots left in agy's folder: \(left.count)")
+        Settings.shared.antigravityModel = saved
+        let started = Settings.shared.antigravityConversations.count
+        backend.shutdown()
+        // The processes take a moment to go; then agy is asked to delete what they left in its history.
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        AntigravityBackend.sweep()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        print("Conversations Navi started: \(started); still in agy's history after clearing: \(Settings.shared.antigravityConversations.count)")
+        exit(0)
+    }
+    RunLoop.main.run()
+}
 if CommandLine.arguments.contains("--moved-on-check") {
     // Debug: takes the screenshot a question would send, waits 2 s (or not, with --now), and says
     // whether the screen has moved on since, and how long that look took. Nothing is drawn or sent.

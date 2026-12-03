@@ -133,6 +133,15 @@ final class Connection {
 
     private(set) var claudeCode: CLIState = .checking
     private(set) var apiKey: KeyState = .none
+    /// Google's Antigravity CLI. Whether it's installed is looked at locally; whether it's
+    /// signed in is asked of `agy` only while it is the connection, or when the user asks.
+    private(set) var antigravity: AntigravityProbe.Found = .missing
+    private(set) var checkingAntigravity = false
+    /// The models the signed-in plan lists, for Settings.
+    var antigravityModels: [Antigravity.Model] {
+        if case .ready(_, let models) = antigravity { return models }
+        return []
+    }
     /// A failure seen on a real ask (expired sign-in, plan limit), cleared by
     /// the next answer or a fresh probe.
     private(set) var runtimeProblem: (Backend, ConnectionProblem)?
@@ -162,6 +171,12 @@ final class Connection {
             case .problem(let p, _): return p
             default: break
             }
+        case .antigravity:
+            switch antigravity {
+            case .missing: return .antigravityMissing
+            case .problem(let p, _): return p
+            default: break
+            }
         }
         return nil
     }
@@ -176,11 +191,17 @@ final class Connection {
         case .api:
             if case .ready(let masked, let env) = apiKey { return "API key " + masked + (env ? " (from environment)" : "") }
             return "Checking your API key…"
+        case .antigravity:
+            guard case .ready(_, let models) = antigravity else { return "Checking Antigravity…" }
+            let chosen = Settings.shared.antigravityModel
+            let model = models.first { $0.slug == chosen }?.name ?? (chosen.isEmpty ? nil : chosen)
+            return "Antigravity · " + (model ?? "Google AI plan")
         }
     }
 
     /// Re-checks both. Calls while one is running share it.
     func refresh() {
+        checkAntigravity(signIn: Settings.shared.backend == .antigravity)
         guard probing == nil else { return }
         probeGen += 1
         let gen = probeGen
@@ -239,10 +260,34 @@ final class Connection {
         changed()
     }
 
+    /// Looks for `agy`; with `signIn`, also asks it for its models, which says whether it is
+    /// signed in (no plan quota used). A sign-in already known isn't thrown away by a local look.
+    func checkAntigravity(signIn: Bool) {
+        guard !checkingAntigravity else { return }
+        checkingAntigravity = signIn
+        if signIn { changed() }
+        Task { [weak self] in
+            let found = signIn ? await AntigravityProbe.signIn() : await AntigravityProbe.local()
+            guard let self else { return }
+            let before = self.antigravity
+            if signIn { self.checkingAntigravity = false }
+            switch (found, before) {
+            case (.installed, .ready), (.installed, .problem): break   // a local look knows less than the last real answer
+            default: self.antigravity = found
+            }
+            if case .ready = self.antigravity {
+                if self.runtimeProblem?.0 == .antigravity { self.runtimeProblem = nil }
+            }
+            if self.antigravity != before { trace("Connection: Antigravity \(self.antigravity.traceText)") }
+            if signIn || self.antigravity != before { self.changed() }
+        }
+    }
+
     /// The user picked a connection: theirs from now on.
     func choose(_ b: Backend) {
         Settings.shared.backend = b
         Settings.shared.backendChosen = true
+        if b == .antigravity { checkAntigravity(signIn: true) }
         changed()
     }
 
@@ -315,9 +360,10 @@ final class Connection {
 
     /// `GET /v1/models`: free, uses no tokens, and fails exactly as a bad key
     /// would on a real ask. A key with no credit may still pass; that shows up
-    /// on the first ask instead.
+    /// on the first ask instead. Its answer is also the list of models the key can use,
+    /// which is where the Model menu's names and each family's newest model come from.
     static func check(_ key: String) async -> ConnectionProblem? {
-        var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=1")!)
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/models?limit=100")!)
         req.timeoutInterval = 15
         req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -326,6 +372,13 @@ final class Connection {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             // Rate-limited still means the key itself works.
             if status == 429 { return nil }
+            if status == 200 {
+                let list = ClaudeModels.parse(data)
+                if !list.isEmpty, list != Settings.shared.claudeModels {
+                    Settings.shared.claudeModels = list
+                    trace("Connection: Anthropic lists \(list.count) model\(list.count == 1 ? "" : "s") for the key; newest \(list[0].id)")
+                }
+            }
             return ConnectionProblem(status: status, body: String(decoding: data, as: UTF8.self))
         } catch {
             return .unreachable
@@ -339,6 +392,17 @@ private extension Connection.CLIState {
         case .checking: return "checking"
         case .ready(let s): return "claude \(s.version) ready (\(s.authMethod), \(s.subscription ?? "-"))"
         case .problem(let p, _): return "claude: \(p.sentence)"
+        }
+    }
+}
+
+private extension AntigravityProbe.Found {
+    var traceText: String {
+        switch self {
+        case .missing: return "not installed"
+        case .installed(let v): return "agy \(v) found"
+        case .ready(let v, let models): return "agy \(v) signed in, \(models.count) model\(models.count == 1 ? "" : "s")"
+        case .problem(let p, _): return p.sentence
         }
     }
 }

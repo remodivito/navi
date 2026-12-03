@@ -446,5 +446,7 @@ public enum CoreSelfTest {
 
         // Shared files: read at runtime, matching what's compiled in
         NewCoreChecks.run(check)
+        AntigravityChecks.run(check)
+        ClaudeModelsChecks.run(check)
     }
 }

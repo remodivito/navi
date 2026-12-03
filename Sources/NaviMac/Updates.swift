@@ -43,7 +43,7 @@ enum ReportProblem {
 
     static func open(crashSummary: String? = nil) {
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let connection = Settings.shared.backend == .cli ? "Claude Code" : "API key"
+        let connection = [Backend.cli: "Claude Code", .api: "API key", .antigravity: "Antigravity"][Settings.shared.backend] ?? "Claude Code"
         var body = """
         **What happened**
 
