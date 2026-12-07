@@ -452,6 +452,17 @@ if let i = CommandLine.arguments.firstIndex(of: "--caption-film"), CommandLine.a
     exit(0)
 }
 #endif
+#if DEBUG
+// A picture of the setup guide on one step (0 Accessibility, 1 Screen Recording, 2 Claude), drawn unseen.
+if let i = CommandLine.arguments.firstIndex(of: "--setup-render"), CommandLine.arguments.count > i + 2 {
+    _ = NSApplication.shared
+    let step = SetupGuide.Step(rawValue: Int(CommandLine.arguments[i + 1]) ?? 2) ?? .claude
+    let png = SetupGuide().picture(of: step)?.representation(using: .png, properties: [:])
+    try? png?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 2]))
+    print(png == nil ? "No picture." : "Wrote \(CommandLine.arguments[i + 2])")
+    exit(png == nil ? 1 : 0)
+}
+#endif
 if CommandLine.arguments.contains("--selftest") {
     SelfTest.run()
     exit(0)

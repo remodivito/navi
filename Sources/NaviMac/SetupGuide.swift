@@ -31,6 +31,14 @@ final class SetupGuide: NSPanel {
             case .claude: ("Let's connect ", "Claude", ": your Claude Code sign-in, or an API key.")
             }
         }
+        /// A quieter line under the sentence. The Claude step says plainly what Navi is: a front
+        /// end for the person's own Claude, with nothing of its own in between.
+        var note: String? {
+            switch self {
+            case .claude: "I'm a front end for your own Claude: what you ask, and a picture of your screen, go straight from this Mac to Claude under your account. I have no servers of my own."
+            default: nil
+            }
+        }
         var done: String {
             switch self {
             case .clicks: "Clicks: on."
@@ -64,6 +72,8 @@ final class SetupGuide: NSPanel {
     private let kicker = NSTextField(labelWithString: "")
     private let words = NSTextField(wrappingLabelWithString: "")
     private let prior = NSTextField(wrappingLabelWithString: "")
+    private let note = NSTextField(wrappingLabelWithString: "")
+    private weak var column: NSStackView?
     private var rows: [Step: (mark: StepMark, label: NSTextField)] = [:]
     private let later = InkButton("Later", target: nil, action: nil)
     private let main = InkButton("Open Settings", role: .primary, target: nil, action: nil)
@@ -110,8 +120,16 @@ final class SetupGuide: NSPanel {
             label.widthAnchor.constraint(equalToConstant: Self.width - 32).isActive = true
             stack.addArrangedSubview(label)
         }
+        note.font = Look.ui(12, .regular)
+        note.textColor = Look.softText
+        note.preferredMaxLayoutWidth = Self.width - 32
+        note.widthAnchor.constraint(equalToConstant: Self.width - 32).isActive = true
+        note.isHidden = true
+        stack.addArrangedSubview(note)
+        column = stack
         stack.setCustomSpacing(3, after: prior)
         stack.setCustomSpacing(14, after: words)
+        stack.setCustomSpacing(14, after: note)
 
         let rule = NSBox()
         rule.boxType = .custom
@@ -231,6 +249,7 @@ final class SetupGuide: NSPanel {
         guard let step = current else { return finish() }
         let n = (Step.required.firstIndex(of: step) ?? Step.required.count - 1) + 1
         kicker.attributedStringValue = Self.kick("SETTING UP · \(n) OF \(Step.required.count)")
+        show(note: step.note)
         say(step.ask)
         later.title = "Later"
         main.title = step == .claude ? (Self.oneClickClaude ? "Connect Claude" : "Choose…") : "Open Settings"
@@ -246,6 +265,7 @@ final class SetupGuide: NSPanel {
         guard !finished else { return }
         finished = true
         kicker.attributedStringValue = Self.kick("ALL SET")
+        show(note: nil)
         words.attributedStringValue = Self.sentence(("Tap ", Settings.shared.hotkeyLabel, " and ask me anything. Drop slides or notes on the ask bar and I'll use them too."))
         later.isHidden = true
         main.title = "Done"
@@ -422,7 +442,39 @@ final class SetupGuide: NSPanel {
         DragTile.follow(above: frame)
     }
 
+    #if DEBUG
+    /// A picture of the pane on one step, drawn unseen (`Navi --setup-render <step> <out.png>`).
+    func picture(of step: Step) -> NSBitmapImageRep? {
+        current = step
+        for s in Step.allCases {
+            guard let row = rows[s] else { continue }
+            let done = s.rawValue < step.rawValue
+            row.mark.state = done ? .done(animated: false) : s == step ? .now : .waiting
+            row.label.textColor = s == step ? Look.warmWhite : done ? Look.softText : Look.faintText
+        }
+        let n = (Step.required.firstIndex(of: step) ?? 0) + 1
+        kicker.attributedStringValue = Self.kick("SETTING UP · \(n) OF \(Step.required.count)")
+        if step.rawValue > 0, let before = Step(rawValue: step.rawValue - 1) { prior.stringValue = before.done }
+        show(note: step.note)
+        words.attributedStringValue = Self.sentence(step.ask, cool: true)
+        main.title = step == .claude ? "Connect Claude" : "Open Settings"
+        fit()
+        guard let view = contentView else { return nil }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep
+    }
+    #endif
+
     // MARK: Words
+
+    /// The quiet line under the sentence: the step's own, or none.
+    private func show(note text: String?) {
+        note.stringValue = text ?? ""
+        note.isHidden = text == nil
+        column?.setCustomSpacing(text == nil ? 14 : 7, after: words)
+    }
 
     private func say(_ s: (String, String, String)) {
         words.attributedStringValue = Self.sentence(s)
