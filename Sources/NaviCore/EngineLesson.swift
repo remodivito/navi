@@ -1078,9 +1078,10 @@ extension Tutor.Engine {
     /// A short note in the caption by the pointer, outside any answer.
     func note(kicker: String, _ text: String) {
         light.summon()
-        caption.setKicker(kicker)
         caption.read(text, named: [], at: screens.pointerLocation(), near: nil,
                      wordsPerSecond: 40, colours: [:], practice: false, stay: true, pauses: [])
+        // After the words: reading a sentence clears the kicker.
+        caption.setKicker(kicker)
         caption.answerDone(holdUntilStep: false)
     }
 

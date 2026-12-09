@@ -11,7 +11,7 @@ extension Tutor.Engine {
     /// Another app came forward. `display` is where its front window is, if known.
     public func appCameForward(pid: Int32, name: String, display: ScreenID?) {
         // A system dialog (a password or permission prompt) isn't them moving on.
-        if let id = ui.bundleID(of: pid), Tutor.systemDialogs.contains(id) {
+        if let id = ui.bundleID(of: pid), Tutor.isSystemDialog(id) {
             trace("\(name) came up (a system dialog): carrying on.")
             return
         }

@@ -211,7 +211,7 @@ final class Connection {
             let (c, k) = await (cli, key)
             guard let self, gen == self.probeGen else { return }
             self.probing = nil
-            self.claudeCode = Self.state(c)
+            self.claudeCode = Self.state(c, refused: Self.ownSignInRefused)
             if let k { self.apiKey = k }
             if case .ready = self.claudeCode, self.runtimeProblem?.0 == .cli { self.runtimeProblem = nil }
             trace("Connection: \(self.claudeCode.traceText), key \(self.apiKey.traceText)")
@@ -297,6 +297,7 @@ final class Connection {
     }
 
     private func note(_ result: Result<Void, Error>, via b: Backend) {
+        rememberRefusal(result, via: b)
         switch result {
         case .success:
             guard runtimeProblem?.0 == b else { return }
@@ -312,6 +313,40 @@ final class Connection {
             refresh()
         }
         changed()
+    }
+
+    /// Navi's own sign-in is saved and Claude refused it on a real ask. `claude auth status` can't
+    /// tell (it counts any saved token as signed in), so the refusal is remembered by the
+    /// sign-in's fingerprint: a restart doesn't show it connected again, and a new one starts clean.
+    nonisolated static var ownSignInRefused: Bool {
+        guard let token = Keychain.claudeToken else { return false }
+        return Settings.shared.refusedSignIn == ClaudeAccess.fingerprint(token)
+    }
+
+    /// Keeps `Settings.refusedSignIn` in step with a real ask through Claude Code; a change re-probes,
+    /// so the status follows (refused, or connected again once an ask works).
+    private func rememberRefusal(_ result: Result<Void, Error>, via b: Backend) {
+        guard b == .cli, let token = Keychain.claudeToken else { return }
+        let was = Settings.shared.refusedSignIn
+        let now = Self.refusedSignIn(after: result, fingerprint: ClaudeAccess.fingerprint(token), was: was)
+        guard now != was else { return }
+        Settings.shared.refusedSignIn = now
+        trace(now.isEmpty ? "Connection: Navi's own sign-in works again." : "Connection: Claude refused Navi's own sign-in.")
+        if case .success = result { refresh() }   // a failure re-probes in `note`
+    }
+
+    /// Navi's own sign-in was removed: nothing of it is remembered.
+    func forgetRefusal() {
+        Settings.shared.refusedSignIn = ""
+    }
+
+    /// What to remember after an ask: this sign-in's fingerprint when Claude refused it, nothing once
+    /// it worked, else as it was (a plan limit or a busy Claude says nothing about the sign-in).
+    nonisolated static func refusedSignIn(after result: Result<Void, Error>, fingerprint: String, was: String) -> String {
+        switch result {
+        case .success: return was == fingerprint ? "" : was
+        case .failure(let e): return ConnectionProblem(error: e) == .ownSignInRejected ? fingerprint : was
+        }
     }
 
     /// First run only: Claude Code if it's signed in, else a working saved key.
@@ -332,10 +367,13 @@ final class Connection {
 
     private func changed() { onChange.forEach { $0() } }
 
-    private static func state(_ p: ClaudeCode.Probe) -> CLIState {
+    /// What a probe means. `refused`: Claude refused Navi's own sign-in on a real ask, which
+    /// outranks the probe's "signed in" (it only saw that a token is saved).
+    nonisolated static func state(_ p: ClaudeCode.Probe, refused: Bool) -> CLIState {
         switch p {
         case .notInstalled: return .problem(.notInstalled, nil)
         case .unresponsive: return .problem(.unresponsive, nil)
+        case .found(let s) where refused: return .problem(.ownSignInRejected, s)
         case .found(let s): return s.loggedIn ? .ready(s) : .problem(.notSignedIn, s)
         }
     }

@@ -2,7 +2,12 @@
 // monitor with Navi's light following the pointer and one sketched ring
 // drawing itself, measured frame by frame.
 //
-//   swift run NaviWin [--seconds N] [--capturable]    Esc quits early.
+//   swift run NaviWin                                 Navi: tap right Ctrl to ask
+//   swift run NaviWin --ask "question" [--demo-click-steps] [--capturable]   one question, end to end, then quit
+//   swift run NaviWin --spike [--seconds N] [--capturable]    the milestone 1 overlay; Esc quits early.
+//   swift run NaviWin --check                         the core's and the shell's checks, nothing drawn
+//   swift run NaviWin --check-capture                 a test disc for under a second, to check exclusion
+//   swift run NaviWin --demo-marks [--capturable]     every mark and the light, about 25 s
 //
 // --capturable leaves the overlay in screenshots, as the control for checking
 // that it's otherwise excluded.
@@ -11,8 +16,45 @@ import WinSDK
 import NaviWinGfx
 import NaviCore
 
+// Navi links as a Windows app (no console window). Started from a console with
+// nothing redirected, its output goes back to that console.
+if GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == DWORD(FILE_TYPE_UNKNOWN), AttachConsole(DWORD(bitPattern: -1)) {
+    _ = freopen("CONOUT$", "w", stdout)
+    _ = freopen("CONOUT$", "w", stderr)
+}
+// Without a console of its own, every console program Navi starts (claude.exe)
+// would open a terminal window. A console with no window is shared by them all.
+if GetConsoleWindow() == nil {
+    let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map { ($0, GetStdHandle($0)) }
+    typealias AllocWithOptions = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<UInt32>?) -> HRESULT
+    var options: (mode: UInt32, useShowWindow: Int32, showWindow: UInt16) = (2, 0, 0)   // ALLOC_CONSOLE_MODE_NO_WINDOW
+    if let f = GetProcAddress(GetModuleHandleW(Array("kernel32.dll".utf16) + [0]), "AllocConsoleWithOptions") {
+        _ = withUnsafeMutableBytes(of: &options) { unsafeBitCast(f, to: AllocWithOptions.self)($0.baseAddress!, nil) }   // Windows 11 24H2
+    } else if AllocConsole() {
+        ShowWindow(GetConsoleWindow(), SW_HIDE)
+    }
+    // Keep output that was redirected (tests read it).
+    for (which, handle) in saved where handle != nil && handle != INVALID_HANDLE_VALUE { SetStdHandle(which, handle) }
+}
 setvbuf(stdout, nil, _IONBF, 0)
 let args = CommandLine.arguments
+// Checks, demos and one-off questions never touch the user's kept lessons.
+if args.contains(where: { $0.hasPrefix("--check") || $0.hasPrefix("--demo") || $0 == "--ask" || $0 == "--spike" || $0 == "--kept-sample" }) {
+    Bookmarks.useScratch()
+}
+// The installed and portable app keep Navi.log (events and timings only), for testers to send.
+if AppVersion.kind != .development, !args.contains(where: { $0.hasPrefix("--check") || $0.hasPrefix("--demo") }) { Trace.toFile = true }
+#if DEBUG || NAVI_LEARNER
+// The learner's takes are scored from the log, questions and all: test builds only.
+if args.contains("--demo-learner") {
+    Trace.toFile = true
+    Trace.logsContent = true
+}
+#endif
+if args.contains("--check") { exit(Checks.run()) }
+if args.contains("--check-capture") { exit(Checks.captureExclusion()) }
+if args.contains("--demo-marks") { exit(MarkDemo.run(capturable: args.contains("--capturable"))) }
+if !args.contains("--spike") { exit(AppMain.run(args)) }
 let seconds = args.firstIndex(of: "--seconds").flatMap { Double(args[$0 + 1]) } ?? 30
 let capturable = args.contains("--capturable")
 

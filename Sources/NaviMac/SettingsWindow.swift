@@ -1,6 +1,6 @@
 import AppKit
 
-/// Navi's settings: one page of short cards under kicker headings, in Navi's ink,
+/// Navi's settings: one page of short cards with no headings, in Navi's ink,
 /// with the Claude connection first and lit by the lamp. Everything that used to
 /// crowd the menu bar menu lives here; the menu keeps only what's used every day.
 final class SettingsWindow: NSWindow {
@@ -123,11 +123,17 @@ final class SettingsWindow: NSWindow {
             }))
             connection.append(row("Thinking", detail: "More is slower, and a little better", control: popup(["Low", "Medium", "High"],
                 selected: ["low", "medium", "high"].firstIndex(of: s.effort) ?? 1) { i in app.setEffort(["low", "medium", "high"][i]) }))
-            connection.append(row("Navi's own sign-in", detail: "Kept in your Keychain, so Navi stays signed in",
-                control: Keychain.claudeToken == nil ? button("Set up…") { app.keepSignedIn() } : button("Remove…") { app.removeOwnSignIn(); Self.refresh() }))
+            // A saved sign-in that Claude refused: set it up again, or remove it to use Claude Code's.
+            let refused = MainActor.assumeIsolated { c.problem(for: .cli) == .ownSignInRejected }
+            let remove = button("Remove…") { app.removeOwnSignIn(); Self.refresh() }
+            connection.append(row("Navi's own sign-in",
+                detail: refused ? "Claude didn't accept it. Set it up again, or remove it to use Claude Code's own"
+                                : "Kept in your Keychain, so Navi stays signed in",
+                control: Keychain.claudeToken == nil ? button("Set up…") { app.keepSignedIn() }
+                    : refused ? pair(remove, button("Set up…") { app.keepSignedIn() }) : remove))
         }
         connection.append(row("Connection details", control: button("Open…") { app.showConnection() }))
-        stack.addArrangedSubview(card(s.backend == .antigravity ? "ANTIGRAVITY" : "CLAUDE", lit: true, connection))
+        stack.addArrangedSubview(card(lit: true, connection))
 
         // Asking: the shortcut and the typing key.
         let trigger = TapTrigger.Mode(rawValue: s.typeTrigger) ?? .rightOption
@@ -140,14 +146,14 @@ final class SettingsWindow: NSWindow {
                     app.setTypeTrigger(TapTrigger.Mode.allCases[i]); Self.refresh()
                 }),
         ]
-        stack.addArrangedSubview(card("ASKING", asking))
+        stack.addArrangedSubview(card(asking))
 
-        stack.addArrangedSubview(card("ON SCREEN", [
+        stack.addArrangedSubview(card([
             row("Show Navi's light", detail: "The light that follows the pointer", control: toggle(s.buddy) { app.setBuddy($0) }),
         ]))
 
         let allowed = OnboardingWindow.allGranted
-        stack.addArrangedSubview(card("PRIVACY", [
+        stack.addArrangedSubview(card([
             row("Send app and document context", detail: "The app's name, its window and a short excerpt",
                 control: toggle(s.context) { s.context = $0 }),
             row("Let Claude look at your Mac", detail: "Read-only: installed apps, files you mention, your past conversations. Keys and passwords are off limits.",
@@ -158,13 +164,13 @@ final class SettingsWindow: NSWindow {
             row("History", detail: "Your conversations from the last 7 days", control: button("Open…") { HistoryWindow.show() }),
         ]))
 
-        stack.addArrangedSubview(card("TEACHING", [
+        stack.addArrangedSubview(card([
             row("Skills", detail: "What Navi knows about your apps, and learns as it teaches", control: button("Open folder…") { app.openSkillsFolder() }),
             row("Saved notes", detail: "What you ask Navi to keep goes in Notes, in a Navi folder",
                 control: button("Open Notes…") { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Notes.app")) }),
         ]))
 
-        stack.addArrangedSubview(card("GENERAL", [
+        stack.addArrangedSubview(card([
             // The switch shows what macOS says, not what was asked for: put back if it didn't take.
             row("Open at login", detail: LoginItem.awaitingApproval ? "Waiting for your OK in System Settings › Login Items" : nil,
                 control: toggle(LoginItem.isOn) { if !LoginItem.set($0) { Self.refresh() } }),
@@ -183,7 +189,7 @@ final class SettingsWindow: NSWindow {
         // Fine-tuning that the defaults already get right: last, and folded until asked for.
         let fold = row("Fine-tuning", detail: "Strokes, snapping, the pointer and screen recordings",
                        control: button(Self.showAdvanced ? "Hide" : "Show…") { Self.showAdvanced.toggle(); Self.refresh() })
-        stack.addArrangedSubview(card("ADVANCED", [fold] + (Self.showAdvanced ? [
+        stack.addArrangedSubview(card([fold] + (Self.showAdvanced ? [
             row("Hand-drawn strokes", control: toggle(s.sketch) { s.sketch = $0 }),
             row("Snap to buttons and fields", detail: "Experimental", control: toggle(s.snap) { s.snap = $0 }),
             row("Keep Navi beside the pointer", control: toggle(s.naviAlways) { app.setNaviAlways($0) }),
@@ -218,8 +224,8 @@ final class SettingsWindow: NSWindow {
         return h
     }
 
-    /// A card: a kicker heading, then its rows.
-    private func card(_ kicker: String, lit: Bool = false, _ rows: [NSView]) -> NSView {
+    /// A card: its rows, which say what they are, so it has no heading.
+    private func card(lit: Bool = false, _ rows: [NSView]) -> NSView {
         let v = NSView()
         v.wantsLayer = true
         v.layer?.cornerRadius = 14
@@ -233,17 +239,15 @@ final class SettingsWindow: NSWindow {
             v.layer?.shadowRadius = 14
             v.layer?.shadowOffset = .zero
         }
-        let k = NSTextField(labelWithAttributedString: NSAttributedString(string: kicker, attributes: [
-            .font: Look.ui(10.5, .semibold), .foregroundColor: Look.faintText, .kern: 1.3]))
-        let inner = NSStackView(views: [k] + rows)
+        let inner = NSStackView(views: rows)
         inner.orientation = .vertical
         inner.alignment = .leading
         inner.spacing = 0
-        inner.setCustomSpacing(6, after: k)
         inner.translatesAutoresizingMaskIntoConstraints = false
         v.addSubview(inner)
         NSLayoutConstraint.activate([
-            inner.topAnchor.constraint(equalTo: v.topAnchor, constant: 12), inner.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 14),
+            // Rows bring 8 pt above and below, so 8 here matches the bottom.
+            inner.topAnchor.constraint(equalTo: v.topAnchor, constant: 8), inner.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: 14),
             inner.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -14), inner.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -8),
             v.widthAnchor.constraint(equalToConstant: width - 44),
         ])
@@ -308,6 +312,13 @@ final class SettingsWindow: NSWindow {
     private func button(_ title: String, _ action: @escaping () -> Void) -> NSView {
         let b = ClosureButton(title, action)
         return b
+    }
+
+    /// Two controls side by side, for a row with a choice.
+    private func pair(_ a: NSView, _ b: NSView) -> NSView {
+        let p = NSStackView(views: [a, b])
+        p.spacing = 6
+        return p
     }
 
     private func popup(_ items: [String], selected: Int, _ chose: @escaping (Int) -> Void) -> NSView {

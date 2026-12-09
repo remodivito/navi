@@ -17,7 +17,8 @@ public enum NaviFiles {
     }()
 
     /// ~/Library/Logs/Navi.log (the app's own log; a terminal run prints instead).
-    public static let log: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    /// Where there's no Library folder (Windows), Logs\Navi.log in Navi's own folder.
+    public static let log: URL = (FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first ?? support)
         .appendingPathComponent("Logs/Navi.log")
 
     /// ~/Library/Logs/Navi.previous.log: the log before it last reached 2 MB.

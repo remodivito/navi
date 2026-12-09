@@ -129,6 +129,9 @@ public enum Tutor {
         "com.apple.terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
         "org.alacritty", "io.alacritty", "com.github.wez.wezterm", "dev.warp.warp-stable", "dev.warp.warp",
         "co.zeit.hyper", "org.tabby", "com.raphaelamorim.rio", "dev.commandline.waveterm",
+        // Windows, where an app is known by its program's name.
+        "windowsterminal.exe", "conhost.exe", "openconsole.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wsl.exe",
+        "wezterm-gui.exe", "alacritty.exe", "mintty.exe", "hyper.exe", "tabby.exe", "warp.exe", "rio.exe", "putty.exe",
     ]
     public static func isTerminal(bundleID: String?) -> Bool {
         bundleID.map { terminals.contains($0.lowercased()) } ?? false
@@ -791,6 +794,15 @@ public enum Tutor {
         "com.apple.LocalAuthentication.UIAgent", "com.apple.accessibility.universalAccessAuthWarn",
         "com.apple.CoreLocationAgent", "com.apple.tccd",
     ]
+    /// The same on Windows, where an app's id is its executable's name: UAC, the credential
+    /// prompt, the lock screen, and the shell's toasts and flyouts.
+    public static let systemDialogExes: Set<String> = [
+        "consent.exe", "credentialuibroker.exe", "lockapp.exe", "shellexperiencehost.exe",
+    ]
+    /// Whether the app with this id (a Mac bundle id or a Windows executable) is a system dialog.
+    public static func isSystemDialog(_ id: String) -> Bool {
+        systemDialogs.contains(id) || systemDialogExes.contains(id.lowercased())
+    }
 
     /// How long after an errand an app coming forward counts as the errand's doing.
     public static let errandSettle: TimeInterval = 6

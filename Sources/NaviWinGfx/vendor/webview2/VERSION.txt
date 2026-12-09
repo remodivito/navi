@@ -1,0 +1,1 @@
+1.0.4314.35 (nuget.org Microsoft.Web.WebView2, SHA-512 checked against nuget.org's catalog)

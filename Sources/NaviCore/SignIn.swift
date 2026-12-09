@@ -15,10 +15,18 @@ import Foundation
 public enum SignIn {
     public enum Failure: Error { case notInstalled, noToken(String), timedOut }
 
-    /// Terminal output without colour codes and cursor movement.
+    /// Terminal output without colour codes and cursor movement. A move to another line
+    /// (Windows' pseudo-console draws its screen that way, with no line breaks) becomes a line
+    /// break, and a move along the line a space, so the line after the token is never glued on.
     public static func clean(_ s: String) -> String {
+        let lineMove = try! NSRegularExpression(pattern: #"\x1B\[[0-9;]*[HfBEd]"#)
+        let alongMove = try! NSRegularExpression(pattern: #"\x1B\[[0-9]*C"#)
         let ansi = try! NSRegularExpression(pattern: #"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07|[@-Z\\-_])"#)
-        return ansi.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+        var t = s
+        for (re, with) in [(lineMove, "\n"), (alongMove, " "), (ansi, "")] {
+            t = re.stringByReplacingMatches(in: t, range: NSRange(location: 0, length: (t as NSString).length), withTemplate: with)
+        }
+        return t
     }
 
     /// The output with any token taken out, safe to log: a short tail only.
@@ -48,14 +56,23 @@ public enum SignIn {
         let unix = text.replacingOccurrences(of: "\r", with: "")
         let joined = unix.replacingOccurrences(of: #"(?<!\n)\n(?!\n)"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\n+"#, with: " ", options: .regularExpression)
-        for candidate in [text, rejoined, joined] {
+        // The longest reading wins: a wrap at 80 columns leaves an 80-character piece that
+        // looks like a token on its own. A real token is about a hundred characters.
+        let found = [text, rejoined, joined].compactMap { candidate -> String? in
             let ns = candidate as NSString
-            // A real token is about a hundred characters; a shorter match is a wrapped fragment.
-            if let m = pattern.firstMatch(in: candidate, range: NSRange(location: 0, length: ns.length)), m.range.length >= 80 {
-                return ns.substring(with: m.range)
-            }
+            guard let m = pattern.firstMatch(in: candidate, range: NSRange(location: 0, length: ns.length)) else { return nil }
+            return unglued(ns.substring(with: m.range), before: ns.substring(from: m.range.upperBound))
         }
-        return nil
+        return found.filter { $0.count >= 80 }.max { $0.count < $1.count }
+    }
+
+    /// The token without the first word of the sentence after it, if that was glued on ("…xQ"
+    /// + "Store this token securely" read as "…xQStore", which Claude refuses): a token is
+    /// followed by the end of its line, never by a space and more words.
+    static func unglued(_ token: String, before rest: String) -> String {
+        guard rest.range(of: #"^ +[a-z]"#, options: .regularExpression) != nil,
+              let word = token.range(of: #"[A-Z][a-z]{2,}$"#, options: .regularExpression) else { return token }
+        return String(token[..<word.lowerBound])
     }
 }
 

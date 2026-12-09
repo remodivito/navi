@@ -87,6 +87,9 @@ public enum MenuKeys {
         Chord(.control, "Up"), Chord(.control, "Down"), Chord(.control, "Left"), Chord(.control, "Right"),
         Chord([.control, .command], "Q"), Chord([.control, .command], "Space"), Chord([.control, .command], "F"),
         Chord(.command, "C"), Chord(.command, "V"), Chord(.command, "X"), Chord(.command, "A"), Chord(.command, "Z"),
+        // Windows' own, which many apps don't list in a menu.
+        Chord(.control, "C"), Chord(.control, "V"), Chord(.control, "X"), Chord(.control, "A"), Chord(.control, "Z"),
+        Chord(.control, "Y"), Chord(.option, "Tab"), Chord(.option, "F4"),
     ]
 
     /// "Settings…" and "Settings..." are the same item.

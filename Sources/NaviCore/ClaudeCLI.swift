@@ -18,6 +18,9 @@ public final class CLIBackend: ChatBackend {
         let process: Process
         let stdin: FileHandle
         let args: [String]
+        /// The sign-in it was started with (`ClaudeAccess.signInStamp`): a process never
+        /// outlives a change of sign-in, and only its own sign-in is blamed for its failures.
+        let signIn = ClaudeAccess.signInStamp
         let spawnedAt = Date()
         var buffer = Data()
         /// The last of stderr, kept as bytes: a chunk can end inside a character.
@@ -39,6 +42,8 @@ public final class CLIBackend: ChatBackend {
     private var lastUsed = Date.distantPast
     private var staleTimer: Timer?
     private var shutDown = false
+    /// The sign-in the turn running now was sent with (its process may be gone when it ends).
+    private var turnSignIn = ""
 
     private var continuation: CheckedContinuation<String, Error>?
     private var streamed = ""
@@ -78,11 +83,12 @@ public final class CLIBackend: ChatBackend {
     /// is one; otherwise the replacement starts at once.
     public func reset() {
         shutDown = false
-        // A process started with other settings (a tool switched off, say) is replaced even if it's fresh.
-        let stale = active.map { $0.args != Self.arguments() } ?? false
+        // A process started with other settings (a tool switched off, say) or another sign-in
+        // (a new one saved, or one taken away) is replaced even if it's fresh.
+        let stale = active.map { !Self.current($0) } ?? false
         guard stale || continuation != nil || active?.hasHistory == true || active?.process.isRunning != true else { return }
         stop(error: continuation != nil ? CancellationError() : nil)
-        if let s = spare, s.process.isRunning, s.args == Self.arguments() {
+        if let s = spare, s.process.isRunning, Self.current(s) {
             spare = nil
             active = s
             Timing.log("swapped in the spare process (warm for \(Timing.ms(s.spawnedAt, Date())))")
@@ -91,6 +97,14 @@ public final class CLIBackend: ChatBackend {
             prewarm()
         }
     }
+
+    /// Whether a process was started with the settings and the sign-in in use now.
+    private static func current(_ slot: Slot) -> Bool {
+        slot.args == arguments() && slot.signIn == ClaudeAccess.signInStamp
+    }
+
+    /// Whether the active process (when there is one) was started with the sign-in in use now (checks).
+    public var startedWithCurrentSignIn: Bool { active.map { $0.signIn == ClaudeAccess.signInStamp } ?? true }
 
     /// Stops both processes for good (app quitting); nothing is restarted.
     public func shutdown() {
@@ -103,6 +117,12 @@ public final class CLIBackend: ChatBackend {
     public func send(_ content: [[String: Any]], onText: @escaping (String) -> Void) async throws -> String {
         // Backstop for a timer that fired late (e.g. across sleep).
         if hasHistory, Date().timeIntervalSince(lastUsed) > Self.staleAfter { reset() }
+        // The sign-in changed since it started (and nothing reset it): never ask with the old one.
+        if continuation == nil, let a = active, a.signIn != ClaudeAccess.signInStamp {
+            Timing.log("the sign-in changed: a fresh process")
+            stop()
+            discardSpare()
+        }
         if active?.process.isRunning != true {
             Timing.log("cold start: no warm process")
             active = try spawn()
@@ -133,6 +153,7 @@ public final class CLIBackend: ChatBackend {
             guard Self.deliver(data, to: slot.stdin) else { throw ClaudeCLIError.failed("couldn't reach claude") }
         }
         slot.hasHistory = true
+        turnSignIn = slot.signIn
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
@@ -191,6 +212,17 @@ public final class CLIBackend: ChatBackend {
         "~/Library/Application Support/Slack/**", "~/Library/Application Support/discord/**", "~/Library/Application Support/Signal/**",
         "~/Library/Application Support/Telegram Desktop/**", "~/Library/Application Support/1Password/**",
         "~/Library/Application Support/Bitwarden/**",
+        // The same on Windows (Claude Code matches "~/" and forward slashes there too):
+        // Credential Manager's files and DPAPI keys, browser profiles, Store apps' data,
+        // PowerShell's history, Outlook, and the registry hive.
+        "~/AppData/Roaming/Microsoft/Credentials/**", "~/AppData/Local/Microsoft/Credentials/**",
+        "~/AppData/Roaming/Microsoft/Protect/**", "~/AppData/Roaming/Microsoft/Crypto/**", "~/AppData/Roaming/Microsoft/Vault/**",
+        "~/AppData/Local/Microsoft/Vault/**", "~/AppData/Local/Microsoft/Edge/User Data/**", "~/AppData/Local/Google/Chrome/User Data/**",
+        "~/AppData/Local/BraveSoftware/**", "~/AppData/Roaming/Mozilla/**", "~/AppData/Roaming/Opera Software/**",
+        "~/AppData/Local/Packages/**", "~/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/**",
+        "~/AppData/Local/Microsoft/Outlook/**", "~/AppData/Roaming/Slack/**", "~/AppData/Roaming/discord/**",
+        "~/AppData/Roaming/Signal/**", "~/AppData/Roaming/Telegram Desktop/**", "~/AppData/Local/1Password/**",
+        "~/AppData/Roaming/Bitwarden/**", "~/NTUSER.DAT*",
         // Secret files wherever they are. A bare `**/` is relative to the working
         // directory (Navi's is a temp folder), so these start from the root (`//`).
         "//**/.env", "//**/.env.*", "//**/*.env", "//**/.envrc", "//**/*.pem", "//**/*.key", "//**/*.p12", "//**/*.pfx", "//**/*.kdbx", "//**/*.ppk",
@@ -201,13 +233,16 @@ public final class CLIBackend: ChatBackend {
     /// different settings (model, effort) isn't used.
     private static func arguments() -> [String] {
         let settings = Settings.shared
+        let prompt = Prompt.system(for: .current, tools: Prompt.tools(cli: true, readFiles: settings.readFiles))
         var args = [
             "-p",
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--verbose",
             "--include-partial-messages",    // stream text as it's written
-            "--system-prompt", Prompt.system(for: .current, tools: Prompt.tools(cli: true, readFiles: settings.readFiles)),
+        ]
+        args += ["--system-prompt", prompt]
+        args += [
             // Web search, for real links (a page to open, a file to download); no fetch,
             // since opening the page and looking is quicker and shows them. And reading
             // the Mac, read-only: installed apps, local files, Navi's own past
@@ -226,15 +261,35 @@ public final class CLIBackend: ChatBackend {
         // Skipping settings also skips the user's default model, so pass it on.
         let model = settings.model.isEmpty ? userDefaultModel() : settings.model
         if let model, !model.isEmpty { args += ["--model", model] }
+        // A command line too long for this computer (Windows': 32,767 characters) takes the prompt from a file.
+        let length = args.reduce(0) { $0 + $1.utf16.count + 3 } + 300   // and the program's own path
+        if length > Platform.current.commandLineLimit, let i = args.firstIndex(of: "--system-prompt"), let file = promptFile(prompt) {
+            args[i] = "--system-prompt-file"
+            args[i + 1] = file
+        }
         return args
+    }
+
+    /// The prompt in a file of its own in the temp folder, readable by the user alone, named by
+    /// its contents so the same prompt gives the same command line (a warm spare still matches).
+    static func promptFile(_ prompt: String) -> String? {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325   // FNV-1a
+        for b in prompt.utf8 { hash = (hash ^ UInt64(b)) &* 0x100_0000_01b3 }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("navi-system-prompt-\(String(hash, radix: 16)).txt")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(atPath: url.path, contents: Data(prompt.utf8), attributes: [.posixPermissions: 0o600]) else { return nil }
+        }
+        return url.path
     }
 
     private func spawn() throws -> Slot {
         guard let exe = Self.executable() else { throw ClaudeCLIError.notFound }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: exe)
         let args = Self.arguments()
-        p.arguments = args
+        let launch = ClaudeAccess.launch(exe, args)
+        p.executableURL = URL(fileURLWithPath: launch.executable)
+        p.arguments = launch.arguments
+        trace("[cli-timing] command line: \(launch.arguments.reduce(launch.executable.utf16.count) { $0 + $1.utf16.count + 3 }) characters")
         // Run somewhere neutral so no project CLAUDE.md gets pulled in.
         p.currentDirectoryURL = FileManager.default.temporaryDirectory
         // No ANTHROPIC_API_KEY, so plan usage never turns into API billing.
@@ -443,6 +498,7 @@ public final class CLIBackend: ChatBackend {
 
     private func finish(_ result: Result<String, Error>) {
         guard let cont = continuation else { return }
+        ClaudeAccess.answeredWith = turnSignIn
         ClaudeAccess.report(result.map { _ in () }, .cli)
         continuation = nil
         onText = nil

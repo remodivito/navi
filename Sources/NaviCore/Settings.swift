@@ -70,6 +70,9 @@ public final class Settings {
     /// False until the user picks a connection or the first run picks one that
     /// works (see `Connection.chooseOnFirstRun`).
     public var backendChosen: Bool { get { d.bool(forKey: "backendChosen") } set { d.set(newValue, forKey: "backendChosen") } }
+    /// The fingerprint (`ClaudeAccess.fingerprint`) of Navi's own sign-in that Claude last
+    /// refused, or "": a refused one isn't shown as connected, even after a restart.
+    public var refusedSignIn: String { get { d.string(forKey: "refusedSignIn") ?? "" } set { d.set(newValue, forKey: "refusedSignIn") } }
     /// A `claude` the user located by hand; "" means search for it.
     public var claudePath: String { get { d.string(forKey: "claudePath") ?? "" } set { d.set(newValue, forKey: "claudePath") } }
     /// A Claude family ("opus"), or "" for the backend's default (Claude Code's own setting, or

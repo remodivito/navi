@@ -766,6 +766,12 @@ public enum EngineChecks {
               && Tutor.scrollTarget("Scroll up in the left panel until you see the Group enable section.") == "Group enable"
               && Tutor.scrollTarget("Scroll down until you see \"Hot Corners\".") == "Hot Corners"
               && Tutor.scrollTarget("Scroll down a bit more.") == nil)
+        check("secrets are off limits to Claude's read tools on both platforms",
+              ["~/.ssh/**", "~/Library/Keychains/**", "~/AppData/Roaming/Microsoft/Credentials/**", "~/AppData/Local/Google/Chrome/User Data/**",
+               "//**/.env"].allSatisfy { p in ["Read", "Grep", "Glob"].allSatisfy { CLIBackend.offLimits.contains("\($0)(\(p))") } })
+        check("system dialogs on both platforms aren't switching away",
+              Tutor.isSystemDialog("com.apple.SecurityAgent") && Tutor.isSystemDialog("consent.exe")
+              && Tutor.isSystemDialog("CredentialUIBroker.exe") && !Tutor.isSystemDialog("chrome.exe"))
         check("scroll step: only an instruction to scroll counts",
               Tutor.asksToScroll("Scroll down to Export.") && Tutor.asksToScroll("Keep scrolling until you see Layers.")
               && !Tutor.asksToScroll("No need to scroll: it's right here.") && !Tutor.asksToScroll("Click the scrollbar's arrow."))

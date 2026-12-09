@@ -6,6 +6,7 @@
 #include <d2d1_1.h>
 #include <dcomp.h>
 #include <dwmapi.h>
+#include <roapi.h>
 #include "NaviWinGfx.h"
 
 template <class T> static void release(T *&p) { if (p) { p->Release(); p = nullptr; } }
@@ -30,8 +31,17 @@ struct NWSurface {
 
 static D2D1_COLOR_F colour(NWColor c) { return D2D1::ColorF(c.r, c.g, c.b, c.a); }
 
+// For Text.cpp.
+ID2D1Factory1 *nw_d2d_factory(void) { return d2dFactory; }
+ID2D1Device *nw_d2d_device(void) { return d2dDevice; }
+ID2D1DeviceContext *nw_surface_dc(NWSurface *s) { return s->dc; }
+ID2D1SolidColorBrush *nw_surface_brush(NWSurface *s) { return s->brush; }
+
 extern "C" int32_t nw_init(void) {
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    // WinRT (capture) and COM (WIC) on this thread; already set up is fine.
+    HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return hr;
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                    nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr);
     if (FAILED(hr)) return hr;
     if (FAILED(hr = d3d->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgiDevice))) return hr;

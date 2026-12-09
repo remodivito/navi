@@ -4,6 +4,9 @@ import Foundation
 /// sees for it.
 public enum ConnectionProblem: Equatable {
     case notInstalled, notSignedIn, unresponsive, signInExpired
+    /// Navi's own sign-in (its saved `claude setup-token`) was the one Claude refused, so
+    /// signing Claude Code in again wouldn't help: Navi's own has to be set up again.
+    case ownSignInRejected
     /// The plan's usage limit; the reset time as the CLI gave it, when it did.
     case planLimit(String?)
     case noKey, keyRejected, keyForbidden, noCredit, unreachable, busy
@@ -17,6 +20,7 @@ public enum ConnectionProblem: Equatable {
         case .notSignedIn: return "Claude Code is installed but not signed in."
         case .unresponsive: return "Found Claude Code, but it didn't respond."
         case .signInExpired: return "Claude Code needs you to sign in again (Navi's own sign-in, in Settings, stops this happening)."
+        case .ownSignInRejected: return "Claude didn't accept Navi's own sign-in. Sign in again, or remove it to use Claude Code's."
         case .planLimit(let reset?): return "Your Claude plan's limit resets \(reset)."
         case .planLimit(nil): return "You've reached your Claude plan's limit for now."
         case .noKey: return "No API key saved yet."
@@ -37,19 +41,22 @@ public enum ConnectionProblem: Equatable {
         switch self {
         case .planLimit, .busy, .unreachable, .other, .antigravityLimit: return sentence
         case .antigravityMissing, .antigravitySignIn: return "I can't reach Antigravity. " + sentence + " It's in Settings."
+        case .ownSignInRejected: return "I can't reach Claude: it didn't accept Navi's own sign-in. Sign in again in Settings."
         default: return "I can't reach Claude. " + sentence + " It's in Settings."
         }
     }
 
-    /// Recognises auth and limit failures in `claude -p` output or stderr.
-    public init?(cliText t: String) {
+    /// Recognises auth and limit failures in `claude -p` output or stderr. `ownToken`: Navi
+    /// passed its own sign-in (`ClaudeAccess.usesOwnToken`), so a refused sign-in is that one.
+    public init?(cliText t: String, ownToken: Bool = false) {
         let s = t.lowercased()
         if s.contains("hit your limit") || s.contains("usage limit") || s.contains("limit reached") {
             self = .planLimit(Self.resetTime(t))
         } else if s.contains("/login") || s.contains("not logged in") || s.contains("login expired")
                     || s.contains("oauth token") || s.contains("authentication_error") || s.contains("invalid api key")
-                    || s.contains("failed to authenticate") || s.contains("oauth session") {
-            self = .signInExpired
+                    || s.contains("failed to authenticate") || s.contains("oauth session")
+                    || s.contains("access token") || s.contains("token is invalid") {
+            self = ownToken ? .ownSignInRejected : .signInExpired
         } else if s.contains("overloaded") || s.range(of: #"\b529\b"#, options: .regularExpression) != nil {
             self = .busy
         } else if s.contains("unknown option") || s.contains("unknown argument") {
@@ -82,7 +89,7 @@ public enum ConnectionProblem: Equatable {
         switch error {
         case ClaudeCLIError.notFound: self = .notInstalled
         case ClaudeCLIError.failed(let m), ClaudeCLIError.exited(let m):
-            guard let p = ConnectionProblem(cliText: m) else { return nil }
+            guard let p = ConnectionProblem(cliText: m, ownToken: ClaudeAccess.usesOwnToken) else { return nil }
             self = p
         case AntigravityError.notInstalled: self = .antigravityMissing
         case AntigravityError.signedOut: self = .antigravitySignIn

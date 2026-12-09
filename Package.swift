@@ -40,19 +40,36 @@ let shellTargets: [Target] = [
     // headers are C++ only, so Swift can't call them directly.
     .target(
         name: "NaviWinGfx",
+        exclude: ["vendor/webview2/LICENSE.txt", "vendor/webview2/VERSION.txt", "vendor/webview2/x64"],
+        cxxSettings: [.headerSearchPath("vendor/webview2/include")],
         linkerSettings: [
+            // WebView2's loader, linked in (the note card and the sketch engine).
+            .unsafeFlags(["-Xlinker", "/LIBPATH:Sources/NaviWinGfx/vendor/webview2/x64"]),
+            .linkedLibrary("WebView2LoaderStatic"),
+            .linkedLibrary("version"),
             .linkedLibrary("d3d11"),
             .linkedLibrary("dxgi"),
             .linkedLibrary("d2d1"),
             .linkedLibrary("dcomp"),
             .linkedLibrary("dwmapi"),
+            .linkedLibrary("windowsapp"),      // WinRT activation: Windows Graphics Capture
+            .linkedLibrary("windowscodecs"),   // WIC: JPEG encoding
+            .linkedLibrary("ole32"),
+            .linkedLibrary("oleaut32"),        // BSTRs from UI Automation
+            .linkedLibrary("uiautomationcore"),
+            .linkedLibrary("shell32"),         // errands: the Apps folder, Explorer, launching
         ]
     ),
     // The Windows shell: for now, a bare overlay on every screen.
     .executableTarget(
         name: "NaviWin",
         dependencies: ["NaviCore", "NaviWinGfx"],
-        linkerSettings: [.linkedLibrary("user32")]
+        linkerSettings: [
+            .linkedLibrary("user32"), .linkedLibrary("advapi32"), .linkedLibrary("version"),
+            // A Windows app, not a console one: no console window opens with Navi.
+            // Its check and test modes attach to the console they were started from.
+            .unsafeFlags(["-Xlinker", "/SUBSYSTEM:WINDOWS", "-Xlinker", "/ENTRY:mainCRTStartup"]),
+        ]
     ),
 ]
 #else

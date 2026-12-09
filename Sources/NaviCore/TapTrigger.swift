@@ -1,7 +1,7 @@
 import Foundation
 
 /// The quick way to type to Navi: a tap of one key on its own (right ⌥ by
-/// default), or a double tap, chosen in the menu. ⌃⌥Space stays as the chord.
+/// default; right Ctrl on Windows), or a double tap, chosen in the menu. ⌃⌥Space stays as the chord.
 ///
 /// A tap only counts when the key goes down and up within 0.35 s with nothing
 /// else pressed in between, so ⌥ and ⌘ shortcuts keep working. Watching
@@ -9,7 +9,8 @@ import Foundation
 ///
 /// This is the decision alone, on key codes and a platform-neutral modifier set,
 /// so it can be tested and shared; the shell watches the keys and feeds it
-/// (`TapTrigger` on the Mac). The key codes are the Mac's virtual key codes.
+/// (`TapTrigger` on the Mac and Windows). The key codes are the Mac's virtual
+/// key codes; the Windows shell translates its own into them.
 public final class TapDecider {
     /// The modifier keys that matter to a tap, whatever the platform calls them.
     public struct Mods: OptionSet, Equatable {
@@ -25,12 +26,13 @@ public final class TapDecider {
     }
 
     public enum Mode: String, CaseIterable {
-        case rightOption, rightCommand, doubleCommand, doubleOption, fn, off
+        case rightOption, rightCommand, rightControl, doubleCommand, doubleOption, fn, off
 
         public var title: String {
             switch self {
             case .rightOption: return "Tap right ⌥"
             case .rightCommand: return "Tap right ⌘"
+            case .rightControl: return "Tap right ⌃"
             case .doubleCommand: return "Double-tap ⌘"
             case .doubleOption: return "Double-tap ⌥"
             case .fn: return "Tap Fn"
@@ -43,6 +45,7 @@ public final class TapDecider {
             switch self {
             case .rightOption: return [61]
             case .rightCommand: return [54]
+            case .rightControl: return [62]   // Windows' default: right Alt is AltGr on most European layouts
             case .doubleCommand: return [54, 55]
             case .doubleOption: return [58, 61]
             case .fn: return [63]
@@ -54,6 +57,7 @@ public final class TapDecider {
             switch self {
             case .rightOption, .doubleOption: return .option
             case .rightCommand, .doubleCommand: return .command
+            case .rightControl: return .control
             case .fn: return .function
             case .off: return []
             }

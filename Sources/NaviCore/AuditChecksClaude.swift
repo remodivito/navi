@@ -150,12 +150,12 @@ public enum AuditChecksClaude {
                 \(echo(delta("ok")))
                 \(echo(result("ok")))
                 """)
-            setenv("ANTHROPIC_API_KEY", "sk-ant-api03-NOT-FOR-CLAUDE-P", 1)
+            setEnv("ANTHROPIC_API_KEY", "sk-ant-api03-NOT-FOR-CLAUDE-P")
             let parentHasKey = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] != nil
             _ = await turn(dump)
             let args = (try? String(contentsOfFile: dump + ".args", encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
             let env = (try? String(contentsOfFile: dump + ".env", encoding: .utf8)) ?? ""
-            unsetenv("ANTHROPIC_API_KEY")
+            setEnv("ANTHROPIC_API_KEY", nil)
             check("claude -p never sees an API key", parentHasKey && !args.isEmpty && !env.contains("ANTHROPIC_API_KEY="))
             check("claude -p saves no sessions and runs no hooks", args.contains("--no-session-persistence") && args.contains("--setting-sources"))
             let tools = args.firstIndex(of: "--tools").map { args[$0 + 1] } ?? "?"
@@ -269,4 +269,13 @@ public enum AuditChecksClaude {
         check("'529' inside another number isn't a busy signal", ConnectionProblem(cliText: "request took 1529ms") == nil
               && ConnectionProblem(cliText: "API Error: 529 overloaded") == .busy && ConnectionProblem(cliText: "status 529") == .busy)
     }
+}
+
+/// Sets (or, with nil, removes) a variable in this process's environment, on any platform.
+private func setEnv(_ name: String, _ value: String?) {
+    #if os(Windows)
+    _ = _putenv_s(name, value ?? "")   // an empty value removes it
+    #else
+    if let value { setenv(name, value, 1) } else { unsetenv(name) }
+    #endif
 }

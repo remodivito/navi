@@ -196,7 +196,7 @@ final class SetupGuide: NSPanel {
     /// Claude Code isn't installed or isn't signed in, and there's no working key: one button does it.
     static var oneClickClaude: Bool {
         MainActor.assumeIsolated {
-            if case .problem(let p, _) = Connection.shared.claudeCode, [.notInstalled, .notSignedIn, .signInExpired].contains(p) {
+            if case .problem(let p, _) = Connection.shared.claudeCode, [.notInstalled, .notSignedIn, .signInExpired, .ownSignInRejected].contains(p) {
                 if case .ready = Connection.shared.apiKey { return false }
                 return true
             }
@@ -205,6 +205,13 @@ final class SetupGuide: NSPanel {
     }
 
     private var claudeChecking: Bool { MainActor.assumeIsolated { Connection.shared.claudeCode == .checking } }
+
+    /// Navi's own sign-in is saved but Claude refused it: the step isn't done, and says why.
+    static var claudeRefused: Bool {
+        MainActor.assumeIsolated { Connection.shared.problem(for: .cli) == .ownSignInRejected }
+    }
+    /// Whether the Claude step on show was drawn for a refused sign-in (it redraws when that changes).
+    private var shownRefused = false
 
     static var needed: Bool { Step.required.contains { !isDone($0) } }
 
@@ -249,13 +256,17 @@ final class SetupGuide: NSPanel {
         guard let step = current else { return finish() }
         let n = (Step.required.firstIndex(of: step) ?? Step.required.count - 1) + 1
         kicker.attributedStringValue = Self.kick("SETTING UP · \(n) OF \(Step.required.count)")
-        show(note: step.note)
+        // A saved sign-in that Claude refused isn't connected: say so, over the Sign in button.
+        shownRefused = step == .claude && Self.claudeRefused
+        show(note: shownRefused ? "Claude didn't accept Navi's own sign-in, so it isn't connected. Sign in again, "
+                                  + "or remove it in Settings to use Claude Code's own." : step.note)
         say(step.ask)
         later.title = "Later"
-        main.title = step == .claude ? (Self.oneClickClaude ? "Connect Claude" : "Choose…") : "Open Settings"
+        main.title = step == .claude ? (Self.oneClickClaude ? (shownRefused ? "Sign in" : "Connect Claude") : "Choose…") : "Open Settings"
         if step == .claude, claudeChecking { main.title = "Checking…" }
         if step == .claude, Self.oneClickClaude, !claudeChecking {
-            say(("Let's connect ", "Claude", ". I'll install what's needed, then your browser opens so you can sign in."))
+            say(shownRefused ? ("Let's sign ", "Claude", " in again: your browser opens so you can approve Navi's sign-in.")
+                             : ("Let's connect ", "Claude", ". I'll install what's needed, then your browser opens so you can sign in."))
         }
         fit()
         light?(nil)
@@ -287,6 +298,7 @@ final class SetupGuide: NSPanel {
         // never makes Navi active (so nothing else looks again): look every 4 seconds.
         if step == .claude, ticks % 8 == 0 { MainActor.assumeIsolated { Connection.shared.refresh() } }
         if step == .claude, main.title == "Checking…", !claudeChecking { move() }
+        if step == .claude, shownRefused != Self.claudeRefused, !ConnectClaude.running { move() }
         guard step == .screen else { return }
         // Screen Recording only applies after a restart: once the switch reads on (or a
         // while after the drop, in case it can't be read), offer to reopen.

@@ -51,8 +51,12 @@ enum AntigravityChecks {
         // A deny rule beats every allow, so the working folder must sit outside them all.
         let work = AntigravityBackend.folder.resolvingSymlinksInPath().path, plain = AntigravityBackend.folder.path
         let realHome = FileManager.default.homeDirectoryForCurrentUser.path
+        #if !os(Windows)   // Antigravity is a Mac backend: on Windows the temporary folder is under home
         check("antigravity: the working folder is outside every refused folder",
               Antigravity.offLimits(home: realHome).allSatisfy { !(work + "/").hasPrefix($0 + "/") && !(plain + "/").hasPrefix($0 + "/") })
+        #else
+        _ = (work, plain, realHome)
+        #endif
 
         // Reading the stream.
         func event(_ json: String) -> Antigravity.Event {

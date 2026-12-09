@@ -15,4 +15,8 @@ public enum Platform: Sendable, Equatable {
 
     /// What the user's computer is called: "Mac" or "PC".
     public var computer: String { self == .mac ? "Mac" : "PC" }
+
+    /// The longest command line a program can be started with, in characters, with room to
+    /// spare: Windows caps it at 32,767; a Mac's limit is a megabyte, never near.
+    public var commandLineLimit: Int { self == .windows ? 30_000 : Int.max }
 }

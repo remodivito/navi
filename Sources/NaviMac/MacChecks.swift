@@ -360,8 +360,36 @@ enum MacChecks {
                   && entries.filter { $0.hasSuffix(".md") }.allSatisfy { ["README.md", "THIRD_PARTY_NOTICES.md"].contains($0) }
                   && !FileManager.default.fileExists(atPath: repo.appendingPathComponent("PUBLIC-EXCLUDE.txt").path))
         }
+        signInChecks(check)
         check("decision 6: open at login only from /Applications",
               Relocation.inApplications("/Applications/Navi.app") && !Relocation.inApplications("/Volumes/Navi/Navi.app")
               && !Relocation.inApplications("/Users/x/source/navi/Navi.app") && !Relocation.inApplications("/Applications/../tmp/Navi.app"))
+    }
+
+    /// A sign-in of Navi's own that Claude refused (seen on Windows 2026-12-09, "401 OAuth access token is
+    /// invalid" while setup said connected): `claude auth status` still counts the saved token as signed in,
+    /// so the probe that follows a failed ask must not clear the refusal.
+    private static func signInChecks(_ check: (String, Bool) -> Void) {
+        final class Saved: Shell.Secrets { var claudeToken: String? = "sk-ant-oat01-mine"; var apiKey: String? = nil }
+        let old = ClaudeAccess.secrets
+        ClaudeAccess.secrets = Saved()   // `ConnectionProblem(error:)` asks whether Navi passed its own sign-in
+        defer { ClaudeAccess.secrets = old }
+        let refused = ClaudeCLIError.failed("Failed to authenticate. API Error: 401 OAuth access token is invalid.")
+        let mine = ClaudeAccess.fingerprint("sk-ant-oat01-mine"), other = ClaudeAccess.fingerprint("sk-ant-oat01-other")
+        let remembered = Connection.refusedSignIn(after: .failure(refused), fingerprint: mine, was: "")
+        let status = ClaudeCodeStatus(path: "/usr/local/bin/claude", version: "2.1.0", loggedIn: true, authMethod: "oauth_token", subscription: "max")
+        check("refused own sign-in stays refused after the probe: auth status saying signed in doesn't make it connected",
+              remembered == mine
+                && Connection.state(.found(status), refused: remembered == mine) == .problem(.ownSignInRejected, status)
+                && Connection.state(.found(status), refused: false) == .ready(status)
+                && refused.localizedDescription.contains("Navi's own sign-in"))
+        check("a working ask forgets the refusal; a plan limit, or another sign-in working, doesn't",
+              Connection.refusedSignIn(after: .success(()), fingerprint: mine, was: mine) == ""
+                && Connection.refusedSignIn(after: .failure(ClaudeCLIError.failed("You've hit your limit")), fingerprint: mine, was: mine) == mine
+                && Connection.refusedSignIn(after: .success(()), fingerprint: other, was: mine) == mine)
+        ClaudeAccess.secrets = nil
+        check("without Navi's own sign-in, a refused sign-in is Claude Code's to fix, and isn't remembered",
+              ConnectionProblem(error: refused) == .signInExpired
+                && Connection.refusedSignIn(after: .failure(refused), fingerprint: mine, was: "") == "")
     }
 }

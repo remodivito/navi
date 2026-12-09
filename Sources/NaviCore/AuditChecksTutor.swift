@@ -77,7 +77,15 @@ public enum AuditChecksTutor {
         // A turn written to a process whose pipe has gone fails softly instead of crashing the
         // app (2026-11-05: the spare swapped in had stopped, and writeData: raised).
         do {
+            #if os(Windows)
+            // Windows' C runtime ends the process over a descriptor of -1, so here the pipe's reader
+            // has gone instead (the real case): the write fails with "the pipe is being closed".
+            let broken = Pipe()
+            try? broken.fileHandleForReading.close()
+            let gone = broken.fileHandleForWriting
+            #else
             let gone = FileHandle(fileDescriptor: -1, closeOnDealloc: false)   // no file behind it at all
+            #endif
             let live = Pipe()
             check("claude process: a turn to a gone pipe is refused, not a crash",
                   !CLIBackend.deliver(Data("{}\n".utf8), to: gone) && CLIBackend.deliver(Data("{}\n".utf8), to: live.fileHandleForWriting))

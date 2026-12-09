@@ -17,7 +17,15 @@ extension Shell {
         /// The PATH to run `exe` with, given the inherited one (an npm install needs its
         /// own bin directory first, so `node` resolves).
         func path(for exe: String, inherited: String?) -> String
+        /// What to start for `exe` with `arguments`. Usually just that; on Windows an npm
+        /// `claude.cmd` shim can't be started directly (and cmd.exe would cap the command
+        /// line at 8,191 characters, under the system prompt), so the shell runs its script.
+        func launch(_ exe: String, _ arguments: [String]) -> (executable: String, arguments: [String])
     }
+}
+
+extension Shell.ClaudeLocator {
+    public func launch(_ exe: String, _ arguments: [String]) -> (executable: String, arguments: [String]) { (exe, arguments) }
 }
 
 /// How the Claude backends reach the platform: its secrets, where `claude` is, and
@@ -25,10 +33,22 @@ extension Shell {
 public enum ClaudeAccess {
     public static var secrets: (any Shell.Secrets)?
     public static var locator: (any Shell.ClaudeLocator)?
+    /// Which sign-in `claude` runs with now: Navi's own token's fingerprint, or "" for Claude
+    /// Code's own. A process started with another one is replaced before it's asked anything.
+    public static var signInStamp: String { secrets?.claudeToken.map(fingerprint) ?? "" }
+    /// The sign-in the request just reported ran with (set just before `report`): only that
+    /// sign-in is blamed when Claude refuses it, never a newer one saved meanwhile.
+    public static var answeredWith = ""
+
     /// A real request worked or failed (keeps the connection status honest).
     public static var report: (Result<Void, Error>, Backend) -> Void = { _, _ in }
 
     public static func executable() -> String? { locator?.executable() }
+
+    /// What to start to run `exe` with `arguments` (see `ClaudeLocator.launch`).
+    public static func launch(_ exe: String, _ arguments: [String]) -> (executable: String, arguments: [String]) {
+        locator?.launch(exe, arguments) ?? (exe, arguments)
+    }
 
     /// The environment `claude` runs in, for the probe and for `claude -p`.
     public static func environment(for exe: String) -> [String: String] {
@@ -47,7 +67,9 @@ public enum ClaudeAccess {
         // refreshes the shared Claude Code sign-in, so it can't be logged out by (or log out)
         // the Claude app and other sessions.
         if let token = secrets?.claudeToken { env["CLAUDE_CODE_OAUTH_TOKEN"] = token }
-        if let locator { env["PATH"] = locator.path(for: exe, inherited: env["PATH"]) }
+        // Windows spells it "Path"; whatever the case, keep one key.
+        let pathKey = env.keys.first { $0.uppercased() == "PATH" } ?? "PATH"
+        if let locator { env[pathKey] = locator.path(for: exe, inherited: env[pathKey]) }
         return env
     }
 
@@ -57,4 +79,15 @@ public enum ClaudeAccess {
 
     /// The key the API backend uses: the saved one, else the environment's.
     public static var apiKey: String? { secrets?.apiKey ?? environmentKey }
+
+    /// Whether `claude` runs with Navi's own sign-in (so a refused sign-in is that one).
+    public static var usesOwnToken: Bool { secrets?.claudeToken != nil }
+
+    /// A short fingerprint of Navi's own sign-in, never the token itself (FNV-1a, 64 bits):
+    /// enough to remember that Claude refused this one, and forget it once another is saved.
+    public static func fingerprint(_ token: String) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in token.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        return String(h, radix: 16)
+    }
 }

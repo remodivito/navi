@@ -164,7 +164,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         Keychain.removeClaudeToken()
         trace("Removed Navi's own Claude Code token.")
         cli.reset()
-        MainActor.assumeIsolated { Connection.shared.refresh() }
+        MainActor.assumeIsolated {
+            Connection.shared.forgetRefusal()
+            Connection.shared.refresh()
+        }
     }
 
     // MARK: Topic

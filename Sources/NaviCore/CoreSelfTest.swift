@@ -224,6 +224,21 @@ public enum CoreSelfTest {
         check("a token wrapped with a carriage return and indent is joined up", SignIn.token(in: real) == tok)
         check("logged output never holds the token", !SignIn.redacted(real).contains(String(tok.prefix(20))))
         check("no token yet, no token", SignIn.token(in: "Opening browser to sign in…") == nil)
+        // Windows' pseudo-console: the token, then the next line placed by moving the cursor
+        // (no line break), which used to read as the token with "Store" glued on.
+        let after = "Store this token securely. You won't be able to see it again."
+        check("a token followed by a cursor move to the next line has nothing glued on",
+              SignIn.token(in: "\u{1B}[?25l Your OAuth token (valid for 1 year):\u{1B}[5;2H" + tok + "\u{1B}[7;1H" + after) == tok
+                && SignIn.token(in: tok + "\u{1B}[K\u{1B}[8;1H\u{1B}[2C" + after) == tok)
+        // A narrow console that wraps it at 80 columns, then the next paragraph after one or two line breaks.
+        let wrapped = String(tok.prefix(80)) + "\r\n" + String(tok.dropFirst(80))
+        check("a token wrapped at 80 columns, then Store this…, is the token alone (one break or two)",
+              SignIn.token(in: "Your OAuth token:\r\n\r\n" + wrapped + "\r\n\r\n" + after) == tok
+                && SignIn.token(in: "Your OAuth token:\r\n\r\n" + wrapped + "\r\n" + after) == tok)
+        check("a word glued straight onto the token is taken off again (and a token's own ending is left alone)",
+              SignIn.token(in: tok + after) == tok && SignIn.token(in: tok + "\n\n" + after) == tok
+                && SignIn.unglued(tok + "Abc", before: "") == tok + "Abc")
+        check("Claude refusing an OAuth token is a sign-in problem", ConnectionProblem(cliText: "API Error: 401 OAuth access token is invalid") == .signInExpired)
 
         // Greetings
         let noon = Calendar.current.date(bySettingHour: 14, minute: 0, second: 0, of: Date())!
@@ -439,6 +454,16 @@ public enum CoreSelfTest {
         // Connection problems from real CLI and API failures
         check("plan limit with its reset time", ConnectionProblem(cliText: "You've hit your limit · resets 3pm (Europe/London)") == .planLimit("at 3pm"))
         check("expired sign-in", ConnectionProblem(cliText: "Login expired · Please run /login") == .signInExpired)
+        check("a refused sign-in is Navi's own when Navi passed one, and the words say so",
+              ConnectionProblem(cliText: "Failed to authenticate. API Error: 401 OAuth access token is invalid.", ownToken: true) == .ownSignInRejected
+                && ConnectionProblem(cliText: "Failed to authenticate. API Error: 401 OAuth access token is invalid.") == .signInExpired
+                && ConnectionProblem(cliText: "You've hit your limit", ownToken: true) == .planLimit(nil)
+                && ConnectionProblem.ownSignInRejected.spoken.contains("Navi's own sign-in")
+                && !ConnectionProblem.ownSignInRejected.sentence.contains("Claude Code needs you"))
+        check("a sign-in's fingerprint is steady, short, and not the token",
+              ClaudeAccess.fingerprint("sk-ant-oat01-abc") == ClaudeAccess.fingerprint("sk-ant-oat01-abc")
+                && ClaudeAccess.fingerprint("sk-ant-oat01-abc") != ClaudeAccess.fingerprint("sk-ant-oat01-abd")
+                && ClaudeAccess.fingerprint("sk-ant-oat01-abc").count <= 16 && !ClaudeAccess.fingerprint("sk-ant-oat01-abc").contains("sk-ant"))
         check("unrelated CLI failures aren't connection problems", ConnectionProblem(cliText: "some other failure") == nil)
         check("401 is a rejected key", ConnectionProblem(status: 401, body: #"{"error":{"type":"authentication_error","message":"invalid x-api-key"}}"#) == .keyRejected)
         check("credit runs out as a 400", ConnectionProblem(status: 400, body: #"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#) == .noCredit)

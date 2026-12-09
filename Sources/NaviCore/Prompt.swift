@@ -462,9 +462,9 @@ public enum ClaudeCLIError: LocalizedError {
         switch self {
         case .notFound: return ConnectionProblem.notInstalled.spoken
         case .failed(let msg):
-            return ConnectionProblem(cliText: msg)?.spoken ?? "claude -p failed: \(msg.prefix(300))"
+            return ConnectionProblem(cliText: msg, ownToken: ClaudeAccess.usesOwnToken)?.spoken ?? "claude -p failed: \(msg.prefix(300))"
         case .exited(let msg):
-            return ConnectionProblem(cliText: msg)?.spoken ?? "claude -p stopped: \(msg.prefix(300))"
+            return ConnectionProblem(cliText: msg, ownToken: ClaudeAccess.usesOwnToken)?.spoken ?? "claude -p stopped: \(msg.prefix(300))"
         }
     }
 }

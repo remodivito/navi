@@ -168,8 +168,9 @@ final class ConnectionSection: NSStackView {
             cliIcon = .ready
         case .problem(let p, _):
             (cliText, cliIcon) = (p.sentence, .needsYou)
-            let oneClick = !showTerminal && [.notSignedIn, .signInExpired, .notInstalled].contains(p)
-            if oneClick { offerConnect(install: p == .notInstalled) }
+            // Navi's own sign-in, refused: only signing Navi in again (or removing it) helps, not Terminal.
+            let oneClick = p == .ownSignInRejected || !showTerminal && [.notSignedIn, .signInExpired, .notInstalled].contains(p)
+            if oneClick { offerConnect(install: p == .notInstalled, refused: p == .ownSignInRejected) }
             switch oneClick ? nil : p {
             case .notSignedIn?, .signInExpired?:
                 cliChip.command = Self.loginCommand
@@ -205,6 +206,8 @@ final class ConnectionSection: NSStackView {
                 } else {
                     offerConnect(install: false)
                 }
+            } else if p == .ownSignInRejected {
+                offerConnect(install: false, refused: true)
             }
         }
         if cliReady, chosen != .cli, c.problem(for: .cli) == nil { cliText += " Not in use." }
@@ -296,7 +299,8 @@ final class ConnectionSection: NSStackView {
     }
 
     /// The one button, its words while it works, and Terminal one link away.
-    private func offerConnect(install: Bool) {
+    /// `refused`: Navi's own sign-in is saved but Claude refused it, so Terminal is no way round it.
+    private func offerConnect(install: Bool, refused: Bool = false) {
         connect.isHidden = false
         switch connecting {
         case .installing?: connect.title = "Installing…"
@@ -304,11 +308,13 @@ final class ConnectionSection: NSStackView {
         case nil: connect.title = connectProblem != nil ? "Try again" : install ? "Connect Claude" : "Sign in"
         }
         connect.isEnabled = connecting == nil
-        terminalWay.isHidden = connecting != nil
+        terminalWay.isHidden = connecting != nil || refused
         cliHint.stringValue = connectProblem ?? {
             switch connecting {
             case .installing?: return "Downloading Claude Code from claude.ai and setting it up. This takes about a minute."
             case .signingIn?: return "Sign in with your Claude account in the browser, then come back here."
+            case nil where refused:
+                return "Your browser opens so you can approve a new sign-in for Navi. Or remove Navi's own sign-in in Settings to use Claude Code's."
             case nil: return install
                 ? "Installs Claude Code from claude.ai, then your browser opens so you can sign in. Needs a Claude plan (Pro or above). Or use an API key below."
                 : "Your browser opens so you can sign in with your Claude plan. Navi's sign-in lasts about a year."

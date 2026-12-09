@@ -13,13 +13,17 @@ public func trace(_ s: String, content: Bool = false) {
     let line = "[\(f.string(from: Date()))] \(s)"
     print(line)
     fflush(stdout)
-    // The app bundle has no terminal, so it also keeps ~/Library/Logs/Navi.log.
-    guard Bundle.main.bundlePath.hasSuffix(".app"), Trace.keeps(content: content) else { return }
+    // The app has no terminal, so it also keeps Navi.log.
+    guard Trace.toFile, Trace.keeps(content: content) else { return }
     Trace.append(line, to: NaviFiles.log, previous: NaviFiles.previousLog)
 }
 
 /// Navi.log: what it keeps, its size and its permissions.
 public enum Trace {
+    /// Whether lines also go into Navi.log: the Mac's app bundle, or a shell that says so
+    /// (the Windows app, installed or portable, sets it at launch).
+    public static var toFile: Bool = Bundle.main.bundlePath.hasSuffix(".app")
+
     /// Whether the log keeps the user's words and Claude's: development builds (a
     /// `.dev-build` file next to Package.swift) only.
     public static var logsContent: Bool = {

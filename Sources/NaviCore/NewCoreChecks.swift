@@ -171,6 +171,11 @@ enum NewCoreChecks {
         decider.flags(keyCode: 61, mods: .option, at: t0); decider.flags(keyCode: 61, mods: [], at: t0.addingTimeInterval(0.1))
         decider.flags(keyCode: 61, mods: [.option, .shift], at: t0.addingTimeInterval(1)); decider.flags(keyCode: 61, mods: [], at: t0.addingTimeInterval(1.1))
         check("the core's tap decision: right ⌥ alone taps, with ⇧ it doesn't", taps == 1)
+        decider.mode = .rightControl
+        decider.flags(keyCode: 62, mods: .control, at: t0.addingTimeInterval(2)); decider.flags(keyCode: 62, mods: [], at: t0.addingTimeInterval(2.1))
+        decider.flags(keyCode: 62, mods: .control, at: t0.addingTimeInterval(3)); decider.otherKey(); decider.flags(keyCode: 62, mods: [], at: t0.addingTimeInterval(3.1))
+        decider.flags(keyCode: 62, mods: .control, at: t0.addingTimeInterval(4)); decider.flags(keyCode: 62, mods: [], at: t0.addingTimeInterval(4.5))
+        check("right ⌃ alone taps; with a key between, or held too long, it doesn't", taps == 2)
 
         // Claude's connection: Navi's token goes to `claude`, an API key never does.
         final class TestSecrets: Shell.Secrets { var claudeToken: String? = "sk-ant-oat01-test"; var apiKey: String? = nil }
@@ -190,7 +195,8 @@ enum NewCoreChecks {
         #endif
         check("claude gets Navi's own token and its PATH, never an API key",
               env["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-test" && env["ANTHROPIC_API_KEY"] == nil
-              && env["PATH"]?.hasPrefix("/opt/claude/bin:") == true && ClaudeAccess.executable() == "/opt/claude/bin/claude")
+              && env.first(where: { $0.key.uppercased() == "PATH" })?.value.hasPrefix("/opt/claude/bin:") == true   // Windows spells it "Path"
+              && ClaudeAccess.executable() == "/opt/claude/bin/claude")
         (ClaudeAccess.secrets, ClaudeAccess.locator) = (oldSecrets, oldLocator)
 
         // A mark dropped mid-sentence keeps the sentence whole.

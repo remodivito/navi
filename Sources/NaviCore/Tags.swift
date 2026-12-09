@@ -146,6 +146,7 @@ public struct Keep: Equatable {
     /// The note's title, or when to be reminded (as written).
     public var detail: String?
     public var text: String
+    public init(kind: Kind, detail: String?, text: String) { (self.kind, self.detail, self.text) = (kind, detail, text) }
 
     /// What was kept, for the caption: its first 40 characters on one line ("…" if cut).
     public var preview: String {
