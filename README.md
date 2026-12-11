@@ -25,6 +25,10 @@ Google AI plan used through Google's Antigravity.
 To use Google instead, install Antigravity's command-line tool (`agy`), sign in with it in
 Terminal, then pick **Antigravity** under **Connect with** in Navi's Settings.
 
+**Windows**: get [Navi: Tutor from the Microsoft Store](https://apps.microsoft.com/detail/9NNX7SGWQZM2).
+It needs Windows 10 or 11 and a Claude plan or an Anthropic API key; Antigravity isn't
+supported on Windows yet. Setup asks which key opens Navi.
+
 ## Use
 
 - **Ask**: tap **right ⌥** (or **⌃⌥N**) and type. Tap twice to circle something first.
